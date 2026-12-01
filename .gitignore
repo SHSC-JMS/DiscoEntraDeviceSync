@@ -1,0 +1,7 @@
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.pdb
+*.discoPlugin
+!SHSC.EntraDeviceSync-0.3.10.0.discoPlugin

@@ -1,0 +1,497 @@
+using Disco.Models.Repository;
+using Disco.Services;
+using Disco.Services.Authorization;
+using Disco.Services.Plugins;
+using Disco.Services.Plugins.Features.UIExtension;
+using Disco.Services.Tasks;
+using Disco.Data.Repository;
+using Disco.Models.UI.Device;
+using Disco.Models.UI.Job;
+using Quartz;
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Data.Entity;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Web;
+using System.Web.Helpers;
+using System.Web.Mvc;
+using System.Web.Script.Serialization;
+
+namespace SHSC.DiscoEntraDeviceSync
+{
+    [Plugin(Id = "SHSC.EntraDeviceSync", Name = "SHSC Entra Device Sync", Author = "St Helena Secondary College", Url = "https://devices.sthelena.vic.edu.au/Plugin/SHSC.EntraDeviceSync/Index", HostVersionMin = "2.6.26060.0000", HostVersionMax = "2.6.26060.9999")]
+    public sealed class EntraDeviceSyncPlugin : Plugin { }
+
+    [PluginFeature(Id = "SHSC.EntraDeviceSync.CertificateAlert", Name = "Entra Sync Certificate Expiry Alert")]
+    public sealed class EntraCertificateExpiryAlert : UIExtensionFeature<JobIndexModel>
+    {
+        public override void Initialize(DiscoDataContext database) { Register(); }
+        public override UIExtensionResult ExecuteAction(ControllerContext context, JobIndexModel model)
+        {
+            using (DiscoDataContext database = new DiscoDataContext())
+            {
+                EntraSettings settings = EntraSettings.Load(database);
+                if (string.IsNullOrWhiteSpace(settings.CertificateThumbprint)) return Nothing();
+                X509Certificate2 cert = EntraSyncWorker.FindCertificate(settings.CertificateThumbprint);
+                if (cert == null) return Literal("<div class='error' style='margin:1em 0;padding:10px'>SHSC Entra Device Sync alert: the configured certificate cannot be found. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
+                int days = (int)Math.Ceiling((cert.NotAfter - DateTime.Now).TotalDays);
+                if (days > 30) return Nothing();
+                return Literal("<div class='error' style='margin:1em 0;padding:10px'>SHSC Entra Device Sync alert: the Entra certificate " + HttpUtility.HtmlEncode(cert.Thumbprint) + " expires " + HttpUtility.HtmlEncode(cert.NotAfter.ToString("d")) + " (" + days + " day(s)). <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
+            }
+        }
+    }
+
+    // Disco's built-in Details tab renders only its own hardware-detail keys.
+    // This extension presents the values owned by this plug-in without changing
+    // that built-in view or exposing these values as editable device fields.
+    [PluginFeature(Id = "SHSC.EntraDeviceSync.DeviceTab", Name = "Entra Device Sync Device Tab")]
+    public sealed class EntraDeviceSyncDeviceTab : UIExtensionFeature<DeviceShowModel>
+    {
+        private const string Scope = "SHSC.EntraDeviceSync";
+
+        public override void Initialize(DiscoDataContext database) { Register(); }
+
+        public override UIExtensionResult ExecuteAction(ControllerContext context, DeviceShowModel model)
+        {
+            if (model == null || model.Device == null || model.Device.DeviceDetails == null) return Nothing();
+
+            Dictionary<string, string> values = new Dictionary<string, string> {
+                { "Intune device ID", model.Device.DeviceDetails.GetDetail(Scope, "IntuneDeviceId") },
+                { "Entra device ID", model.Device.DeviceDetails.GetDetail(Scope, "EntraDeviceId") },
+                { "Intune device name", model.Device.DeviceDetails.GetDetail(Scope, "DeviceName") },
+                { "Autopilot Group Tag", model.Device.DeviceDetails.GetDetail(Scope, "GroupTag") },
+                { "OS version", model.Device.DeviceDetails.GetDetail(Scope, "OSVersion") },
+                { "Manufacturer", model.Device.DeviceDetails.GetDetail(Scope, "Manufacturer") },
+                { "Model", model.Device.DeviceDetails.GetDetail(Scope, "Model") },
+                { "Intune last sync", model.Device.DeviceDetails.GetDetail(Scope, "LastSyncDateTime") }
+            };
+            if (values.All(v => string.IsNullOrWhiteSpace(v.Value))) return Nothing();
+
+            const string panelId = "DeviceDetailTab-SHSCEntraDeviceSync";
+            StringBuilder html = new StringBuilder();
+            html.Append("<div id='").Append(panelId).Append("' class='DevicePart' style='display:none'><div class='DeviceDetailTab-DetailsContainer'><h2>Entra Device Sync</h2><table><tbody>");
+            foreach (KeyValuePair<string, string> value in values)
+            {
+                html.Append("<tr><th>").Append(HttpUtility.HtmlEncode(value.Key)).Append("</th><td>")
+                    .Append(HttpUtility.HtmlEncode(string.IsNullOrWhiteSpace(value.Value) ? "Not recorded" : value.Value)).Append("</td></tr>");
+            }
+            html.Append("</tbody></table></div></div>");
+            string panel = HttpUtility.JavaScriptStringEncode(html.ToString());
+            string script = "$(function(){var $tabs=$('#DeviceDetailTabs');if(!$('#" + panelId + "').length){$tabs.append('" + panel + "');$('#DeviceDetailTabItems').append('<li><a href=#" + panelId + ">Entra Device Sync</a></li>');if($tabs.hasClass('ui-tabs')){$tabs.tabs('refresh');}else{$tabs.tabs();}}});";
+            return ScriptInline(script);
+        }
+    }
+
+    public sealed class EntraDeviceSyncConfiguration : PluginConfigurationHandler
+    {
+        public override PluginConfigurationHandlerGetResponse Get(Disco.Data.Repository.DiscoDataContext database, Controller controller)
+        {
+            return Response<ConfigurationPage>(new ConfigurationPageModel { Settings = EntraSettings.Load(database), Profiles = database.DeviceProfiles.OrderBy(p => p.Name).ToList() });
+        }
+
+        public override bool Post(Disco.Data.Repository.DiscoDataContext database, FormCollection form, Controller controller)
+        {
+            int profileId = 0;
+            string profileValue = form["DeviceProfileId"] ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(profileValue) && (!int.TryParse(profileValue, out profileId) || database.DeviceProfiles.Find(profileId) == null))
+            {
+                controller.ModelState.AddModelError("DeviceProfileId", "Choose a valid fallback profile, or leave it blank.");
+                return false;
+            }
+            EntraSettings settings = new EntraSettings {
+                TenantId = (form["TenantId"] ?? string.Empty).Trim(), ClientId = (form["ClientId"] ?? string.Empty).Trim(),
+                CertificateThumbprint = NormalizeThumbprint(form["CertificateThumbprint"]), DeviceProfileId = profileId, GroupTagMappings = form["GroupTagMappings"] ?? string.Empty,
+                DailySyncTimes = form["DailySyncTimes"] ?? string.Empty, EveryHours = form["EveryHours"] ?? string.Empty, AuditUserId = (form["AuditUserId"] ?? string.Empty).Trim(), AddDeviceComments = string.Equals(form["AddDeviceComments"], "true", StringComparison.OrdinalIgnoreCase), VerboseLogging = string.Equals(form["VerboseLogging"], "true", StringComparison.OrdinalIgnoreCase)
+            };
+            Guid value;
+            if (!Guid.TryParse(settings.TenantId, out value)) { controller.ModelState.AddModelError("TenantId", "Enter the Tenant ID emitted by the setup script."); return false; }
+            if (!Guid.TryParse(settings.ClientId, out value)) { controller.ModelState.AddModelError("ClientId", "Enter the Client ID emitted by the setup script."); return false; }
+            if (settings.CertificateThumbprint.Length != 40) { controller.ModelState.AddModelError("CertificateThumbprint", "Enter the SHA-1 certificate thumbprint emitted by the setup script."); return false; }
+            try { settings.ParseMappings(); }
+            catch (ArgumentException ex) { controller.ModelState.AddModelError("GroupTagMappings", ex.Message); return false; }
+            if (settings.DeviceProfileId == 0 && settings.ParseMappings().Count == 0) { controller.ModelState.AddModelError("GroupTagMappings", "Configure at least one Group Tag mapping or a fallback profile."); return false; }
+            try { settings.ParseDailyTimes(); }
+            catch (ArgumentException ex) { controller.ModelState.AddModelError("DailySyncTimes", ex.Message); return false; }
+            int hours; if (!string.IsNullOrWhiteSpace(settings.EveryHours) && (!int.TryParse(settings.EveryHours, out hours) || hours < 1 || hours > 168)) { controller.ModelState.AddModelError("EveryHours", "Every X hours must be blank or a whole number from 1 to 168."); return false; }
+            if (settings.AddDeviceComments && string.IsNullOrWhiteSpace(settings.AuditUserId)) { controller.ModelState.AddModelError("AuditUserId", "Enter the Disco user ID used for automated comments."); return false; }
+            settings.Save(database);
+            return true;
+        }
+
+        internal static string NormalizeThumbprint(string value) { return new string((value ?? string.Empty).Where(Uri.IsHexDigit).ToArray()).ToUpperInvariant(); }
+    }
+
+    public sealed class ConfigurationPage : WebViewPage
+    {
+        public override void Execute()
+        {
+            ConfigurationPageModel m = ViewData.Model as ConfigurationPageModel;
+            if (m == null) return;
+            WriteLiteral("<h2>Microsoft Entra / Intune connection</h2><p>Use the setup link on the plug-in page to create the application registration. Run the downloaded script as an administrator on this Disco web server.</p>");
+            TextBox("TenantId", "Tenant ID", m.Settings.TenantId);
+            TextBox("ClientId", "Application (client) ID", m.Settings.ClientId);
+            TextBox("CertificateThumbprint", "Certificate thumbprint", m.Settings.CertificateThumbprint);
+            TextBox("DailySyncTimes", "Daily sync times", m.Settings.DailySyncTimes);
+            WriteLiteral("<p class='field-validation-valid'>Optional. Comma-separated local server times in 24-hour HH:mm format, for example 06:30,12:00,18:30.</p>");
+            TextBox("EveryHours", "Also sync every X hours", m.Settings.EveryHours);
+            WriteLiteral("<p class='field-validation-valid'>Optional. Leave blank to disable interval synchronisation. Scheduled checks run every minute.</p>");
+            TextBox("AuditUserId", "Automated comment author", m.Settings.AuditUserId);
+            WriteLiteral("<div class='editor-label'>Device comments</div><div class='editor-field'><label><input type='checkbox' name='AddDeviceComments' value='true'"); if (m.Settings.AddDeviceComments) WriteLiteral(" checked='checked'"); WriteLiteral("> Add a device comment when the plug-in makes a material change</label></div>");
+            WriteLiteral("<div class='editor-label'>Diagnostics</div><div class='editor-field'><label><input type='checkbox' name='VerboseLogging' value='true'"); if (m.Settings.VerboseLogging) WriteLiteral(" checked='checked'"); WriteLiteral("> Write verbose per-device diagnostic details to the Disco plug-in log</label></div>");
+            WriteLiteral("<div class='editor-label'><label for='GroupTagMappings'>Autopilot Group Tag mappings</label></div><div class='editor-field'><textarea id='GroupTagMappings' name='GroupTagMappings' rows='8' cols='64' placeholder='STUDENTS|3&#10;STAFF|4'>"); Write(HttpUtility.HtmlEncode(m.Settings.GroupTagMappings ?? string.Empty)); WriteLiteral("</textarea><p class='field-validation-valid'>One mapping per line: Group Tag | Disco profile ID.</p></div>");
+            WriteLiteral("<div class='editor-label'><label for='DeviceProfileId'>Fallback profile</label></div><div class='editor-field'><select name='DeviceProfileId' id='DeviceProfileId'><option value=''>No fallback - skip unmapped tags</option>");
+            foreach (DeviceProfile p in m.Profiles) { WriteLiteral("<option value='"); Write(p.Id); WriteLiteral("'"); if (p.Id == m.Settings.DeviceProfileId) WriteLiteral(" selected='selected'"); WriteLiteral(">"); Write(HttpUtility.HtmlEncode(p.ToString())); WriteLiteral("</option>"); }
+            WriteLiteral("</select><p class='field-validation-valid'>Used only when a device has no Group Tag mapping.</p><table><thead><tr><th>Profile ID</th><th>Name</th><th>Short name</th></tr></thead><tbody>"); foreach (DeviceProfile p in m.Profiles) { WriteLiteral("<tr><td>"); Write(p.Id); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.Name)); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.ShortName)); WriteLiteral("</td></tr>"); } WriteLiteral("</tbody></table></div><p><a href='/Plugin/SHSC.EntraDeviceSync/Index'>Open SHSC Entra Device Sync</a></p>");
+        }
+        private void TextBox(string name, string label, string value) { WriteLiteral("<div class='editor-label'><label for='"); Write(name); WriteLiteral("'>"); Write(HttpUtility.HtmlEncode(label)); WriteLiteral("</label></div><div class='editor-field'><input type='text' size='52' id='"); Write(name); WriteLiteral("' name='"); Write(name); WriteLiteral("' value='"); Write(HttpUtility.HtmlAttributeEncode(value ?? string.Empty)); WriteLiteral("'></div>"); }
+    }
+    public sealed class ConfigurationPageModel { public EntraSettings Settings { get; set; } public List<DeviceProfile> Profiles { get; set; } }
+
+    public sealed class EntraSettings
+    {
+        private const string Scope = "Plugin:SHSC.EntraDeviceSync";
+        public string TenantId { get; set; } public string ClientId { get; set; } public string CertificateThumbprint { get; set; } public int DeviceProfileId { get; set; } public string GroupTagMappings { get; set; } public string DailySyncTimes { get; set; } public string EveryHours { get; set; } public string AuditUserId { get; set; } public bool AddDeviceComments { get; set; } public bool VerboseLogging { get; set; }
+        public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
+        public static EntraSettings Load(Disco.Data.Repository.DiscoDataContext db)
+        {
+            Dictionary<string, string> values = db.ConfigurationItems.Where(i => i.Scope == Scope).ToDictionary(i => i.Key, i => i.Value);
+            int profileId; int.TryParse(Value(values, "DeviceProfileId"), out profileId);
+            bool addComments; bool.TryParse(Value(values, "AddDeviceComments", "true"), out addComments); bool verbose; bool.TryParse(Value(values, "VerboseLogging", "false"), out verbose);
+            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
+        }
+        public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); }
+        public Dictionary<string, int> ParseMappings() { Dictionary<string, int> result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); foreach (string sourceLine in (GroupTagMappings ?? string.Empty).Replace("\r", string.Empty).Split('\n')) { string line = sourceLine.Trim(); if (line.Length == 0) continue; string[] pair = line.Split('|'); int id; if (pair.Length != 2 || string.IsNullOrWhiteSpace(pair[0]) || !int.TryParse(pair[1].Trim(), out id) || id <= 0) throw new ArgumentException("Each Group Tag mapping must be in the format Group Tag|Profile ID."); if (result.ContainsKey(pair[0].Trim())) throw new ArgumentException("Each Group Tag can appear only once."); result.Add(pair[0].Trim(), id); } return result; }
+        public List<TimeSpan> ParseDailyTimes() { List<TimeSpan> result = new List<TimeSpan>(); foreach (string value in (DailySyncTimes ?? string.Empty).Split(',')) { string time = value.Trim(); if (time.Length == 0) continue; TimeSpan parsed; if (!TimeSpan.TryParseExact(time, "hh\\:mm", null, out parsed)) throw new ArgumentException("Daily sync times must use 24-hour HH:mm format."); if (!result.Contains(parsed)) result.Add(parsed); } return result; }
+        private static string Value(Dictionary<string, string> values, string key, string defaultValue = "") { return values.ContainsKey(key) ? values[key] : defaultValue; }
+        private static void Put(Disco.Data.Repository.DiscoDataContext db, string key, string value) { ConfigurationItem item = db.ConfigurationItems.SingleOrDefault(i => i.Scope == Scope && i.Key == key); if (item == null) db.ConfigurationItems.Add(new ConfigurationItem { Scope = Scope, Key = key, Value = value ?? string.Empty }); else item.Value = value ?? string.Empty; }
+    }
+
+    // Disco discovers ScheduledTask subclasses when a plug-in is installed. The task
+    // wakes each minute; the configuration determines whether that minute is due.
+    public sealed class EntraDeviceSyncScheduledTask : ScheduledTask
+    {
+        public override string TaskName { get { return "SHSC Entra Device Sync"; } }
+        public override bool SingleInstanceTask { get { return true; } }
+        public override bool LogExceptionsOnly { get { return true; } }
+        public override void InitalizeScheduledTask(DiscoDataContext database)
+        {
+            ScheduleTask(TriggerBuilder.Create().StartAt(DateTimeOffset.Now.AddMinutes(1)).WithSchedule(SimpleScheduleBuilder.RepeatMinutelyForever(1)));
+        }
+        protected override void ExecuteTask()
+        {
+            using (DiscoDataContext database = new DiscoDataContext())
+            {
+                EntraSettings settings = EntraSettings.Load(database);
+                if (!settings.IsConfigured || !IsDue(database, settings, DateTime.Now)) return;
+                EntraPluginLog.Write("Scheduled sync started.");
+                try
+                {
+                    Status.UpdateStatus(10, "Synchronising Entra / Intune devices");
+                    EntraSyncWorker.Run(database, settings);
+                    Put(database, "LastAutomaticSync", DateTime.UtcNow.ToString("o"));
+                    database.SaveChanges();
+                    Status.UpdateStatus(100, "Entra / Intune sync finished");
+                    EntraPluginLog.Write("Scheduled sync finished successfully.");
+                }
+                catch (Exception ex) { EntraPluginLog.Write("Scheduled sync failed: " + ex.GetType().Name + ": " + ex.Message); throw; }
+            }
+        }
+        private static bool IsDue(DiscoDataContext database, EntraSettings settings, DateTime now)
+        {
+            DateTime last; DateTime.TryParse(Get(database, "LastAutomaticSync"), out last);
+            int hours; bool intervalDue = int.TryParse(settings.EveryHours, out hours) && hours > 0 && (last == DateTime.MinValue || last.ToUniversalTime() <= DateTime.UtcNow.AddHours(-hours));
+            bool dailyDue = settings.ParseDailyTimes().Any(t => t.Hours == now.Hour && t.Minutes == now.Minute) && Get(database, "LastDailySlot") != now.ToString("yyyyMMddHHmm");
+            if (dailyDue) Put(database, "LastDailySlot", now.ToString("yyyyMMddHHmm"));
+            return intervalDue || dailyDue;
+        }
+        private static string Get(DiscoDataContext db, string key) { ConfigurationItem i = db.ConfigurationItems.SingleOrDefault(x => x.Scope == "Plugin:SHSC.EntraDeviceSync" && x.Key == key); return i == null ? null : i.Value; }
+        private static void Put(DiscoDataContext db, string key, string value) { ConfigurationItem i = db.ConfigurationItems.SingleOrDefault(x => x.Scope == "Plugin:SHSC.EntraDeviceSync" && x.Key == key); if (i == null) db.ConfigurationItems.Add(new ConfigurationItem { Scope = "Plugin:SHSC.EntraDeviceSync", Key = key, Value = value }); else i.Value = value; }
+    }
+
+    internal static class EntraPluginLog
+    {
+        public static void Write(string message) { Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", message); }
+    }
+
+    internal static class EntraSyncWorker
+    {
+        private const string DetailScope = "SHSC.EntraDeviceSync";
+        public static void Run(DiscoDataContext database, EntraSettings settings)
+        {
+            X509Certificate2 certificate = FindCertificate(settings.CertificateThumbprint);
+            if (certificate == null || !certificate.HasPrivateKey) throw new InvalidOperationException("The configured certificate was not found with a private key in LocalMachine\\My.");
+            List<ManagedDevice> cloudDevices = GraphClient.GetManagedWindowsDevices(settings, certificate); Dictionary<string, int> mappings = settings.ParseMappings();
+            foreach (ManagedDevice cloud in cloudDevices)
+            {
+                if (string.IsNullOrWhiteSpace(cloud.SerialNumber)) continue;
+                string serial = cloud.SerialNumber.Trim().ToUpperInvariant(); int profileId = !string.IsNullOrWhiteSpace(cloud.GroupTag) && mappings.ContainsKey(cloud.GroupTag) ? mappings[cloud.GroupTag] : settings.DeviceProfileId;
+                if (profileId == 0) continue;
+                if (settings.VerboseLogging) EntraPluginLog.Write("Scheduled sync processing " + serial + " from Intune device " + cloud.Id + " with Group Tag '" + (cloud.GroupTag ?? string.Empty) + "'.");
+                Device device = database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+                if (device == null)
+                {
+                    DeviceProfile profile = database.DeviceProfiles.Find(profileId); DeviceModel model = database.DeviceModels.OrderBy(m => m.Id).FirstOrDefault();
+                    if (profile == null || model == null) throw new InvalidOperationException("A configured device profile or a Disco device model is unavailable.");
+                    device = new Device { SerialNumber = serial, DeviceProfileId = profile.Id, DeviceProfile = profile, DeviceModelId = model.Id, DeviceModel = model, CreatedDate = DateTime.Now, AllowUnauthenticatedEnrol = true, DeviceDetails = new List<DeviceDetail>() }; database.Devices.Add(device);
+                }
+                DeviceSyncAudit.Apply(database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, false);
+            }
+            database.SaveChanges();
+        }
+        public static X509Certificate2 FindCertificate(string thumbprint) { using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine)) { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Cast<X509Certificate2>().FirstOrDefault(); } }
+    }
+
+    internal static class DeviceSyncAudit
+    {
+        private const string Scope = "SHSC.EntraDeviceSync";
+        public static bool Apply(DiscoDataContext database, Device device, ManagedDevice cloud, string auditUserId, bool addDeviceComments, bool created)
+        {
+            if (addDeviceComments) EnsureAuditUser(database, auditUserId);
+            if (device.DeviceDetails == null) device.DeviceDetails = new List<DeviceDetail>();
+            List<string> changes = new List<string>();
+            UpdateDiscoDeviceName(device, cloud.DeviceName, changes);
+            Change(device, changes, "IntuneDeviceId", cloud.Id); Change(device, changes, "EntraDeviceId", cloud.AzureAdDeviceId);
+            // Intune's last-sync value is heartbeat telemetry. Keep it current without
+            // creating a device comment or log entry every time Intune checks in.
+            device.SetDetail(Scope, "LastSyncDateTime", string.IsNullOrWhiteSpace(cloud.LastSyncDateTime) ? null : cloud.LastSyncDateTime);
+            Change(device, changes, "GroupTag", cloud.GroupTag);
+            device.SetDetail(Scope, "DeviceName", string.IsNullOrWhiteSpace(cloud.DeviceName) ? null : cloud.DeviceName);
+            Change(device, changes, "OSVersion", cloud.OsVersion); Change(device, changes, "Manufacturer", cloud.Manufacturer); Change(device, changes, "Model", cloud.Model);
+            if (created) changes.Insert(0, "Created Disco device record");
+            if (changes.Count == 0) return false;
+            string message = "SHSC Entra Device Sync changed " + device.SerialNumber + ": " + string.Join("; ", changes);
+            if (addDeviceComments) database.DeviceComments.Add(new DeviceComment { DeviceSerialNumber = device.SerialNumber, TechUserId = auditUserId, Timestamp = DateTime.Now, Comments = "## SHSC Entra Device Sync\r\n\r\n" + string.Join("\r\n", changes) });
+            // Disco 2.6's no-argument LogMessage overload allocates too few log fields.
+            // Supplying an argument selects the safe host overload.
+            Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", message);
+            return true;
+        }
+        private static void Change(Device device, List<string> changes, string key, string value)
+        {
+            string next = string.IsNullOrWhiteSpace(value) ? null : value; string previous = device.DeviceDetails.GetDetail(Scope, key);
+            if (string.Equals(previous, next, StringComparison.Ordinal)) return;
+            device.SetDetail(Scope, key, next); changes.Add(key + ": " + (previous ?? "(empty)") + " -> " + (next ?? "(empty)"));
+        }
+        private static void UpdateDiscoDeviceName(Device device, string intuneDeviceName, List<string> changes)
+        {
+            if (string.IsNullOrWhiteSpace(intuneDeviceName)) return;
+            string nextName = intuneDeviceName.Trim();
+            string currentName = device.ComputerName;
+            if (string.Equals(currentName, nextName, StringComparison.OrdinalIgnoreCase)) return;
+            string domain = device.ComputerDomainName;
+            device.DeviceDomainId = string.IsNullOrWhiteSpace(domain) ? nextName : domain + "\\" + nextName;
+            changes.Add("Disco device name: " + (currentName ?? "(empty)") + " -> " + nextName);
+        }
+        private static void EnsureAuditUser(DiscoDataContext database, string auditUserId)
+        {
+            if (database.Users.Find(auditUserId) != null) return;
+            database.Users.Add(new User { UserId = auditUserId, DisplayName = "SHSC Disco Sync (Automated)" });
+            Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("Created local Disco audit user {0} for Entra sync comments.", auditUserId);
+        }
+    }
+
+    public sealed class EntraDeviceSyncWebHandler : PluginWebHandlerController
+    {
+        private const string DetailScope = "SHSC.EntraDeviceSync";
+        [HttpGet, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
+        public ActionResult Index() { return Content(RenderHome(null), "text/html"); }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
+        public ActionResult DownloadSetupScript() { return File(Encoding.UTF8.GetBytes(SetupScript), "text/plain", "Setup-SHSCEntraDeviceSync.ps1"); }
+
+        [HttpPost, ValidateAntiForgeryToken, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
+        public ActionResult SyncNow()
+        {
+            EntraSettings settings = EntraSettings.Load(Database);
+            if (!settings.IsConfigured) return Content(RenderHome("Configure the tenant, application, certificate and device profile before synchronising."), "text/html");
+            string stage = "starting sync";
+            try
+            {
+                EntraPluginLog.Write("Manual sync started.");
+                stage = "opening the configured certificate";
+                X509Certificate2 certificate = FindCertificate(settings.CertificateThumbprint);
+                if (certificate == null || !certificate.HasPrivateKey) return Content(RenderHome("The configured certificate was not found with a private key in LocalMachine\\My."), "text/html");
+                stage = "reading Intune managed devices";
+                List<ManagedDevice> cloudDevices = GraphClient.GetManagedWindowsDevices(settings, certificate);
+                Dictionary<string, int> mappings = settings.ParseMappings();
+                List<SyncResult> results = new List<SyncResult>();
+                foreach (ManagedDevice cloud in cloudDevices)
+                {
+                    if (string.IsNullOrWhiteSpace(cloud.SerialNumber)) { results.Add(new SyncResult(cloud.DeviceName, "Skipped: Intune did not provide a serial number.")); continue; }
+                    string serial = cloud.SerialNumber.Trim().ToUpperInvariant();
+                    int targetProfileId = settings.DeviceProfileId;
+                    if (!string.IsNullOrWhiteSpace(cloud.GroupTag) && mappings.ContainsKey(cloud.GroupTag)) targetProfileId = mappings[cloud.GroupTag];
+                    if (targetProfileId == 0) { results.Add(new SyncResult(serial, "Skipped: no mapping for Autopilot Group Tag '" + (cloud.GroupTag ?? string.Empty) + "' and no fallback profile.")); continue; }
+                    if (settings.VerboseLogging) EntraPluginLog.Write("Manual sync processing " + serial + " from Intune device " + cloud.Id + " with Group Tag '" + (cloud.GroupTag ?? string.Empty) + "'.");
+                    stage = "loading Disco device " + serial;
+                    Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+                    bool created = false;
+                    if (device == null)
+                    {
+                        stage = "creating Disco device " + serial;
+                        DeviceProfile profile = Database.DeviceProfiles.Find(targetProfileId);
+                        DeviceModel model = Database.DeviceModels.OrderBy(m => m.Id).FirstOrDefault();
+                        if (profile == null) throw new InvalidOperationException("The selected Disco device profile no longer exists.");
+                        if (model == null) throw new InvalidOperationException("Disco has no device model. Create a device model before importing devices.");
+                        // Do not use Device.AddOffline here: Disco 2.6's helper assumes a
+                        // DeviceModel with Id=1 exists, which is not true on this server.
+                        device = new Device { SerialNumber = serial, DeviceProfileId = profile.Id, DeviceProfile = profile, DeviceModelId = model.Id, DeviceModel = model, CreatedDate = DateTime.Now, AllowUnauthenticatedEnrol = true, DeviceDetails = new List<DeviceDetail>() };
+                        Database.Devices.Add(device);
+                        created = true;
+                    }
+                    stage = "storing sync details for " + serial;
+                    bool materiallyChanged = DeviceSyncAudit.Apply(Database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, created);
+                    results.Add(new SyncResult(serial, created ? "Imported" : (materiallyChanged ? "Updated" : "Checked - no material change")));
+                }
+                stage = "saving Disco changes";
+                Database.SaveChanges();
+                EntraPluginLog.Write("Manual sync finished successfully. Processed " + cloudDevices.Count + " current Intune device record(s).");
+                return Content(RenderResults(results, cloudDevices.Count), "text/html");
+            }
+            catch (Exception ex) { EntraPluginLog.Write("Manual sync failed while " + stage + ": " + ex.GetType().Name + ": " + ex.Message); return Content(RenderHome("Sync failed while " + stage + ": " + ex.GetType().Name + ": " + ex.Message), "text/html"); }
+        }
+
+        [HttpPost, ValidateAntiForgeryToken, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
+        public ActionResult CleanupPluginComments(bool confirmCleanup)
+        {
+            if (!confirmCleanup) return Content(RenderHome("Tick the confirmation box before removing plug-in comments."), "text/html");
+            EntraSettings settings = EntraSettings.Load(Database);
+            List<DeviceComment> comments = Database.DeviceComments.Where(c => c.TechUserId == settings.AuditUserId && c.Comments.StartsWith("## SHSC Entra Device Sync")).ToList();
+            foreach (DeviceComment comment in comments) Database.DeviceComments.Remove(comment);
+            Database.SaveChanges();
+            Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", "Removed " + comments.Count + " SHSC Entra Device Sync device comment(s).");
+            return Content(RenderHome("Removed " + comments.Count + " SHSC Entra Device Sync device comment(s)."), "text/html");
+        }
+
+        private static X509Certificate2 FindCertificate(string thumbprint)
+        {
+            using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
+            {
+                store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+                return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Cast<X509Certificate2>().FirstOrDefault();
+            }
+        }
+        private string RenderHome(string message)
+        {
+            EntraSettings s = EntraSettings.Load(Database); StringBuilder h = Start("SHSC Entra Device Sync");
+            if (!string.IsNullOrEmpty(message)) h.Append("<p class='error'>").Append(HttpUtility.HtmlEncode(message)).Append("</p>");
+            h.Append("<p>Imports Windows devices from Intune by serial number and records the Intune last-sync time as a plug-in device detail. It does not change Disco's Active Directory last-network-logon value.</p>")
+             .Append("<p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("DownloadSetupScript"))).Append("'>Download Entra setup script</a></p>");
+            if (!s.IsConfigured) h.Append("<p class='error'>Connection is not configured. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Configure it</a>.</p>");
+            else h.Append("<p>Configured for synchronisation. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Change configuration</a>.</p><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("SyncNow"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<button type='submit'>Sync now</button></form><hr><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("CleanupPluginComments"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<label><input type='checkbox' name='confirmCleanup' value='true'> Remove all device comments created by SHSC Entra Device Sync</label><br><button type='submit'>Remove plug-in comments</button></form>");
+            return End(h);
+        }
+        private string RenderResults(List<SyncResult> results, int queried) { StringBuilder h = Start("Entra device sync results"); h.Append("<p>Intune returned ").Append(queried).Append(" Windows device(s).</p><table><thead><tr><th>Serial number / name</th><th>Result</th></tr></thead><tbody>"); foreach (SyncResult r in results) h.Append("<tr><td>").Append(HttpUtility.HtmlEncode(r.Key)).Append("</td><td>").Append(HttpUtility.HtmlEncode(r.Message)).Append("</td></tr>"); h.Append("</tbody></table><p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("Index"))).Append("'>Back</a></p>"); return End(h); }
+        private string PluginUrl(string action) { return Url.RouteUrl("Plugin", new { PluginId = Manifest.Id, PluginAction = action }); }
+        private static StringBuilder Start(string title) { return new StringBuilder("<div style='max-width:950px;margin:20px auto;font-family:Arial,sans-serif'><h1>").Append(HttpUtility.HtmlEncode(title)).Append("</h1><style>table{border-collapse:collapse;width:100%;margin:1em 0}th,td{border:1px solid #ccc;padding:7px;text-align:left}.error{color:#a00;font-weight:bold}button{padding:8px 14px}</style>"); }
+        private static string End(StringBuilder h) { return h.Append("</div>").ToString(); }
+        private sealed class SyncResult { public string Key; public string Message; public SyncResult(string key, string message) { Key = key; Message = message; } }
+
+        private const string SetupScript = @"# Run this script as Administrator on the Disco web server.
+# Requires Microsoft.Graph PowerShell. It opens an interactive Microsoft sign-in window.
+[CmdletBinding()]
+param([string]$DisplayName = 'SHSC Disco Entra Device Sync', [string]$ExistingClientId)
+$ErrorActionPreference = 'Stop'
+if (-not (Get-Module -ListAvailable Microsoft.Graph.Applications)) { throw 'Install the Microsoft.Graph PowerShell SDK first: Install-Module Microsoft.Graph -Scope AllUsers' }
+$graphAppId = '00000003-0000-0000-c000-000000000000'
+Connect-MgGraph -Scopes 'Application.ReadWrite.All','AppRoleAssignment.ReadWrite.All','Application.Read.All' -NoWelcome
+$graph = Get-MgServicePrincipal -Filter ""appId eq '$graphAppId'""
+$roleValues = 'DeviceManagementManagedDevices.Read.All','DeviceManagementServiceConfig.Read.All','Device.Read.All'
+$roles = foreach ($roleValue in $roleValues) { $role = $graph.AppRoles | Where-Object { $_.Value -eq $roleValue -and $_.AllowedMemberTypes -contains 'Application' }; if (-not $role) { throw ""Microsoft Graph application role not found: $roleValue"" }; $role }
+$required = @{ resourceAppId = $graphAppId; resourceAccess = @($roles | ForEach-Object { @{ id = $_.Id; type = 'Role' } }) }
+if ($ExistingClientId) {
+  $application = Get-MgApplication -Filter ""appId eq '$ExistingClientId'""
+  $servicePrincipal = Get-MgServicePrincipal -Filter ""appId eq '$ExistingClientId'""
+  if (-not $application -or -not $servicePrincipal) { throw ""No application registration and service principal were found for $ExistingClientId."" }
+  Update-MgApplication -ApplicationId $application.Id -RequiredResourceAccess @($required)
+} else {
+  $cert = New-SelfSignedCertificate -Subject ('CN=' + $DisplayName) -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy NonExportable -KeyUsage DigitalSignature -Type Custom -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.2')
+  $keyCredential = @{ type = 'AsymmetricX509Cert'; usage = 'Verify'; key = $cert.RawData; displayName = $DisplayName }
+  $application = New-MgApplication -DisplayName $DisplayName -KeyCredentials @($keyCredential) -RequiredResourceAccess @($required)
+  $servicePrincipal = New-MgServicePrincipal -AppId $application.AppId
+}
+$assignments = Get-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $graph.Id -All
+foreach ($role in $roles) { if (-not ($assignments | Where-Object { $_.PrincipalId -eq $servicePrincipal.Id -and $_.AppRoleId -eq $role.Id })) { New-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $graph.Id -PrincipalId $servicePrincipal.Id -ResourceId $graph.Id -AppRoleId $role.Id | Out-Null } }
+$context = Get-MgContext
+Write-Host ''
+Write-Host 'Copy these values into Disco > Config > Plugins > SHSC Entra Device Sync:' -ForegroundColor Green
+[pscustomobject]@{ TenantId = $context.TenantId; ClientId = $application.AppId; CertificateThumbprint = if ($cert) { $cert.Thumbprint } else { 'Existing certificate - retain the configured thumbprint' }; CertificateStore = 'LocalMachine\My' } | Format-List
+Write-Host 'The certificate private key remains on this server. Do not export it.' -ForegroundColor Yellow
+Disconnect-MgGraph | Out-Null
+";
+    }
+
+    internal sealed class ManagedDevice { public string Id; public string DeviceName; public string SerialNumber; public string AzureAdDeviceId; public string LastSyncDateTime; public string GroupTag; public string Manufacturer; public string Model; public string OsVersion; }
+    internal static class GraphClient
+    {
+        public static List<ManagedDevice> GetManagedWindowsDevices(EntraSettings settings, X509Certificate2 certificate)
+        {
+            string accessToken = Token(settings, certificate); List<ManagedDevice> devices = new List<ManagedDevice>(); Dictionary<string, string> groupTags = GetAutopilotGroupTags(accessToken);
+            string url = "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=id,deviceName,serialNumber,azureADDeviceId,lastSyncDateTime,manufacturer,model,osVersion,operatingSystem&$filter=operatingSystem%20eq%20'Windows'";
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            while (!string.IsNullOrWhiteSpace(url))
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json";
+                Dictionary<string, object> page = GetJson(request, json);
+                object raw; if (page.TryGetValue("value", out raw)) foreach (object record in (IEnumerable)raw) { Dictionary<string, object> r = (Dictionary<string, object>)record; string serial = Value(r, "serialNumber"); devices.Add(new ManagedDevice { Id = Value(r, "id"), DeviceName = Value(r, "deviceName"), SerialNumber = serial, AzureAdDeviceId = Value(r, "azureADDeviceId"), LastSyncDateTime = Value(r, "lastSyncDateTime"), GroupTag = !string.IsNullOrWhiteSpace(serial) && groupTags.ContainsKey(serial) ? groupTags[serial] : null, Manufacturer = Value(r, "manufacturer"), Model = Value(r, "model"), OsVersion = Value(r, "osVersion") }); }
+                url = Value(page, "@odata.nextLink");
+            }
+            // Intune can retain an older co-managed record alongside the current Intune
+            // record for the same physical serial number. Only process the newest record
+            // so stale names, IDs and OS versions cannot overwrite current data.
+            return devices.Where(d => !string.IsNullOrWhiteSpace(d.SerialNumber))
+                .GroupBy(d => d.SerialNumber.Trim(), StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderByDescending(d => ParseGraphDate(d.LastSyncDateTime)).First()).ToList();
+        }
+        private static DateTime ParseGraphDate(string value) { DateTime parsed; return DateTime.TryParse(value, out parsed) ? parsed.ToUniversalTime() : DateTime.MinValue; }
+        private static Dictionary<string, string> GetAutopilotGroupTags(string accessToken)
+        {
+            // Intune's Autopilot service has returned HTTP 500 for this tenant when the
+            // otherwise-optional $select projection is supplied. Fetching the normal
+            // representation is less efficient but avoids relying on that projection.
+            Dictionary<string, string> results = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); string url = "https://graph.microsoft.com/v1.0/deviceManagement/windowsAutopilotDeviceIdentities"; JavaScriptSerializer json = new JavaScriptSerializer();
+            while (!string.IsNullOrWhiteSpace(url))
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json";
+                Dictionary<string, object> page = GetJson(request, json);
+                object raw; if (page.TryGetValue("value", out raw)) foreach (object record in (IEnumerable)raw) { Dictionary<string, object> r = (Dictionary<string, object>)record; string serial = Value(r, "serialNumber"); if (!string.IsNullOrWhiteSpace(serial)) results[serial.Trim().ToUpperInvariant()] = Value(r, "groupTag"); }
+                url = Value(page, "@odata.nextLink");
+            }
+            return results;
+        }
+        private static string Token(EntraSettings s, X509Certificate2 c)
+        {
+            string endpoint = "https://login.microsoftonline.com/" + s.TenantId + "/oauth2/v2.0/token"; string assertion = Assertion(s.ClientId, endpoint, c); string form = "client_id=" + HttpUtility.UrlEncode(s.ClientId) + "&scope=" + HttpUtility.UrlEncode("https://graph.microsoft.com/.default") + "&grant_type=client_credentials&client_assertion_type=" + HttpUtility.UrlEncode("urn:ietf:params:oauth:client-assertion-type:jwt-bearer") + "&client_assertion=" + HttpUtility.UrlEncode(assertion);
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(endpoint); request.Method = "POST"; request.ContentType = "application/x-www-form-urlencoded"; byte[] bytes = Encoding.UTF8.GetBytes(form); request.ContentLength = bytes.Length; using (Stream output = request.GetRequestStream()) output.Write(bytes, 0, bytes.Length);
+            JavaScriptSerializer json = new JavaScriptSerializer(); return Value(GetJson(request, json), "access_token");
+        }
+        private static string Assertion(string clientId, string audience, X509Certificate2 certificate)
+        {
+            string header = B64("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"x5t\":\"" + B64(certificate.GetCertHash()) + "\"}"); long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); string payload = B64("{\"aud\":\"" + audience + "\",\"iss\":\"" + clientId + "\",\"sub\":\"" + clientId + "\",\"jti\":\"" + Guid.NewGuid().ToString() + "\",\"nbf\":" + now + ",\"exp\":" + (now + 300) + "}"); byte[] data = Encoding.ASCII.GetBytes(header + "." + payload); using (RSA rsa = certificate.GetRSAPrivateKey()) return Encoding.ASCII.GetString(data) + "." + B64(rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        }
+        private static Dictionary<string, object> GetJson(HttpWebRequest request, JavaScriptSerializer json)
+        {
+            try
+            {
+                using (WebResponse response = request.GetResponse()) using (StreamReader reader = new StreamReader(response.GetResponseStream())) return json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+            }
+            catch (WebException ex)
+            {
+                string details = ex.Message;
+                if (ex.Response != null)
+                {
+                    using (StreamReader reader = new StreamReader(ex.Response.GetResponseStream())) details = reader.ReadToEnd();
+                }
+                throw new InvalidOperationException("Microsoft Graph request failed for " + request.Method + " " + request.RequestUri.AbsolutePath + ": " + details, ex);
+            }
+        }
+        private static string Value(Dictionary<string, object> dictionary, string key) { object value; return dictionary != null && dictionary.TryGetValue(key, out value) && value != null ? Convert.ToString(value) : null; }
+        private static string B64(string s) { return B64(Encoding.UTF8.GetBytes(s)); } private static string B64(byte[] bytes) { return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
+    }
+}

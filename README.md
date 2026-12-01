@@ -1,0 +1,23 @@
+# SHSC Entra Device Sync (first release)
+
+This plug-in manually imports Windows devices from Intune into Disco by serial number and stores the Intune `lastSyncDateTime` in a plug-in device detail. It does not alter Disco's Active Directory `LastNetworkLogonDate`.
+
+## Setup
+
+1. Install the `.discoPlugin` package in Disco.
+2. Open **Config > Plugins > SHSC Entra Device Sync** and configure one or more `Autopilot Group Tag | Disco profile ID` mappings. A fallback profile is optional and is used only for devices without a matching Group Tag.
+3. Open the plug-in page and download the setup script. Run it **as Administrator on the Disco web server**. It opens Microsoft sign-in, creates a certificate in `LocalMachine\My`, creates the application registration, grants the requested Microsoft Graph application roles, and displays the Tenant ID, Client ID and certificate thumbprint.
+4. Copy those three values to the plug-in configuration page, configure optional scheduled times and/or an interval, then choose **Sync now**.
+
+The setup script requires the Microsoft Graph PowerShell SDK. It deliberately creates no client secret. The private certificate key stays on the Disco server.
+
+If an earlier plug-in release created the app registration before Group Tag support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants the Group Tag read permission to the existing app without creating a replacement app or certificate.
+
+## Matching and data written
+
+- Existing devices match case-insensitively by serial number.
+- A new device needs a non-empty serial number and is created using its mapped Group Tag profile. An unmapped device is skipped unless a fallback profile is configured.
+- The plug-in stores `IntuneDeviceId`, `EntraDeviceId`, `GroupTag`, `LastSyncDateTime`, `DeviceName`, `OSVersion`, `Manufacturer` and `Model` under device-detail scope `SHSC.EntraDeviceSync`.
+- The plug-in adds a read-only **Entra Device Sync** tab to a device page when it has stored at least one of those values.
+- Scheduled sync supports a comma-separated daily local-server schedule (`HH:mm`) and/or an every-X-hours interval. The Disco task scheduler checks the configuration every minute and prevents concurrent sync runs.
+- The Jobs home page displays an alert when the configured certificate is missing or expires within 30 days.

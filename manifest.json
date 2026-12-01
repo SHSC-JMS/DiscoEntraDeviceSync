@@ -1,0 +1,30 @@
+{
+  "Id": "SHSC.EntraDeviceSync",
+  "Name": "SHSC Entra Device Sync",
+  "Author": "St Helena Secondary College",
+  "Url": "https://devices.sthelena.vic.edu.au/Plugin/SHSC.EntraDeviceSync/Index",
+  "Version": "0.3.10.0",
+  "HostVersionMin": "2.6.26060.0000",
+  "HostVersionMax": "2.6.26060.9999",
+  "AssemblyPath": "SHSC.DiscoEntraDeviceSync.dll",
+  "TypeName": "SHSC.DiscoEntraDeviceSync.EntraDeviceSyncPlugin",
+  "ConfigurationHandlerTypeName": "SHSC.DiscoEntraDeviceSync.EntraDeviceSyncConfiguration",
+  "WebHandlerTypeName": "SHSC.DiscoEntraDeviceSync.EntraDeviceSyncWebHandler",
+  "AssemblyReferences": {},
+  "Features": [
+    {
+      "Id": "SHSC.EntraDeviceSync.CertificateAlert",
+      "Name": "Entra Sync Certificate Expiry Alert",
+      "TypeName": "SHSC.DiscoEntraDeviceSync.EntraCertificateExpiryAlert",
+      "CategoryTypeName": "Disco.Services.Plugins.Features.UIExtension.UIExtensionFeature`1",
+      "PrimaryFeature": false
+    },
+    {
+      "Id": "SHSC.EntraDeviceSync.DeviceTab",
+      "Name": "Entra Device Sync Device Tab",
+      "TypeName": "SHSC.DiscoEntraDeviceSync.EntraDeviceSyncDeviceTab",
+      "CategoryTypeName": "Disco.Services.Plugins.Features.UIExtension.UIExtensionFeature`1",
+      "PrimaryFeature": false
+    }
+  ]
+}
