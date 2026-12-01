@@ -25,7 +25,7 @@ using System.Web.Script.Serialization;
 
 namespace SHSC.DiscoEntraDeviceSync
 {
-    [Plugin(Id = "SHSC.EntraDeviceSync", Name = "SHSC Entra Device Sync", Author = "St Helena Secondary College", Url = "https://devices.sthelena.vic.edu.au/Plugin/SHSC.EntraDeviceSync/Index", HostVersionMin = "2.6.26060.0000", HostVersionMax = "2.6.26060.9999")]
+    [Plugin(Id = "SHSC.EntraDeviceSync", Name = "Entra Device Sync", Author = "St Helena Secondary College", Url = "https://github.com/SHSC-JMS/DiscoEntraDeviceSync", HostVersionMin = "2.6.26060.0000", HostVersionMax = "2.6.26060.9999")]
     public sealed class EntraDeviceSyncPlugin : Plugin { }
 
     [PluginFeature(Id = "SHSC.EntraDeviceSync.CertificateAlert", Name = "Entra Sync Certificate Expiry Alert")]
@@ -39,10 +39,10 @@ namespace SHSC.DiscoEntraDeviceSync
                 EntraSettings settings = EntraSettings.Load(database);
                 if (string.IsNullOrWhiteSpace(settings.CertificateThumbprint)) return Nothing();
                 X509Certificate2 cert = EntraSyncWorker.FindCertificate(settings.CertificateThumbprint);
-                if (cert == null) return Literal("<div class='error' style='margin:1em 0;padding:10px'>SHSC Entra Device Sync alert: the configured certificate cannot be found. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
+                if (cert == null) return Literal("<div class='error' style='margin:1em 0;padding:10px'>Entra Device Sync alert: the configured certificate cannot be found. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
                 int days = (int)Math.Ceiling((cert.NotAfter - DateTime.Now).TotalDays);
                 if (days > 30) return Nothing();
-                return Literal("<div class='error' style='margin:1em 0;padding:10px'>SHSC Entra Device Sync alert: the Entra certificate " + HttpUtility.HtmlEncode(cert.Thumbprint) + " expires " + HttpUtility.HtmlEncode(cert.NotAfter.ToString("d")) + " (" + days + " day(s)). <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
+                return Literal("<div class='error' style='margin:1em 0;padding:10px'>Entra Device Sync alert: the Entra certificate " + HttpUtility.HtmlEncode(cert.Thumbprint) + " expires " + HttpUtility.HtmlEncode(cert.NotAfter.ToString("d")) + " (" + days + " day(s)). <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Review configuration</a>.</div>");
             }
         }
     }
@@ -105,13 +105,14 @@ namespace SHSC.DiscoEntraDeviceSync
                 return false;
             }
             EntraSettings settings = new EntraSettings {
-                TenantId = (form["TenantId"] ?? string.Empty).Trim(), ClientId = (form["ClientId"] ?? string.Empty).Trim(),
+                TenantId = (form["TenantId"] ?? string.Empty).Trim(), ClientId = (form["ClientId"] ?? string.Empty).Trim(), ServerUrl = EntraSettings.NormalizeServerUrl(form["ServerUrl"]),
                 CertificateThumbprint = NormalizeThumbprint(form["CertificateThumbprint"]), DeviceProfileId = profileId, GroupTagMappings = form["GroupTagMappings"] ?? string.Empty,
                 DailySyncTimes = form["DailySyncTimes"] ?? string.Empty, EveryHours = form["EveryHours"] ?? string.Empty, AuditUserId = (form["AuditUserId"] ?? string.Empty).Trim(), AddDeviceComments = string.Equals(form["AddDeviceComments"], "true", StringComparison.OrdinalIgnoreCase), VerboseLogging = string.Equals(form["VerboseLogging"], "true", StringComparison.OrdinalIgnoreCase)
             };
             Guid value;
             if (!Guid.TryParse(settings.TenantId, out value)) { controller.ModelState.AddModelError("TenantId", "Enter the Tenant ID emitted by the setup script."); return false; }
             if (!Guid.TryParse(settings.ClientId, out value)) { controller.ModelState.AddModelError("ClientId", "Enter the Client ID emitted by the setup script."); return false; }
+            if (string.IsNullOrWhiteSpace(settings.ServerUrl)) { controller.ModelState.AddModelError("ServerUrl", "Enter the HTTPS URL used to access this Disco server."); return false; }
             if (settings.CertificateThumbprint.Length != 40) { controller.ModelState.AddModelError("CertificateThumbprint", "Enter the SHA-1 certificate thumbprint emitted by the setup script."); return false; }
             try { settings.ParseMappings(); }
             catch (ArgumentException ex) { controller.ModelState.AddModelError("GroupTagMappings", ex.Message); return false; }
@@ -134,6 +135,8 @@ namespace SHSC.DiscoEntraDeviceSync
             ConfigurationPageModel m = ViewData.Model as ConfigurationPageModel;
             if (m == null) return;
             WriteLiteral("<h2>Microsoft Entra / Intune connection</h2><p>Use the setup link on the plug-in page to create the application registration. Run the downloaded script as an administrator on this Disco web server.</p>");
+            TextBox("ServerUrl", "Disco server URL", m.Settings.ServerUrl);
+            WriteLiteral("<p class='field-validation-valid'>The HTTPS address users use to access this Disco server, for example https://devices.example.edu.au. It is used for plug-in links; it is not sent to Microsoft Graph.</p>");
             TextBox("TenantId", "Tenant ID", m.Settings.TenantId);
             TextBox("ClientId", "Application (client) ID", m.Settings.ClientId);
             TextBox("CertificateThumbprint", "Certificate thumbprint", m.Settings.CertificateThumbprint);
@@ -147,7 +150,7 @@ namespace SHSC.DiscoEntraDeviceSync
             WriteLiteral("<div class='editor-label'><label for='GroupTagMappings'>Autopilot Group Tag mappings</label></div><div class='editor-field'><textarea id='GroupTagMappings' name='GroupTagMappings' rows='8' cols='64' placeholder='STUDENTS|3&#10;STAFF|4'>"); Write(HttpUtility.HtmlEncode(m.Settings.GroupTagMappings ?? string.Empty)); WriteLiteral("</textarea><p class='field-validation-valid'>One mapping per line: Group Tag | Disco profile ID.</p></div>");
             WriteLiteral("<div class='editor-label'><label for='DeviceProfileId'>Fallback profile</label></div><div class='editor-field'><select name='DeviceProfileId' id='DeviceProfileId'><option value=''>No fallback - skip unmapped tags</option>");
             foreach (DeviceProfile p in m.Profiles) { WriteLiteral("<option value='"); Write(p.Id); WriteLiteral("'"); if (p.Id == m.Settings.DeviceProfileId) WriteLiteral(" selected='selected'"); WriteLiteral(">"); Write(HttpUtility.HtmlEncode(p.ToString())); WriteLiteral("</option>"); }
-            WriteLiteral("</select><p class='field-validation-valid'>Used only when a device has no Group Tag mapping.</p><table><thead><tr><th>Profile ID</th><th>Name</th><th>Short name</th></tr></thead><tbody>"); foreach (DeviceProfile p in m.Profiles) { WriteLiteral("<tr><td>"); Write(p.Id); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.Name)); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.ShortName)); WriteLiteral("</td></tr>"); } WriteLiteral("</tbody></table></div><p><a href='/Plugin/SHSC.EntraDeviceSync/Index'>Open SHSC Entra Device Sync</a></p>");
+            WriteLiteral("</select><p class='field-validation-valid'>Used only when a device has no Group Tag mapping.</p><table><thead><tr><th>Profile ID</th><th>Name</th><th>Short name</th></tr></thead><tbody>"); foreach (DeviceProfile p in m.Profiles) { WriteLiteral("<tr><td>"); Write(p.Id); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.Name)); WriteLiteral("</td><td>"); Write(HttpUtility.HtmlEncode(p.ShortName)); WriteLiteral("</td></tr>"); } WriteLiteral("</tbody></table></div><p><a href='"); Write(HttpUtility.HtmlAttributeEncode(m.Settings.PluginPageUrl())); WriteLiteral("'>Open Entra Device Sync</a></p>");
         }
         private void TextBox(string name, string label, string value) { WriteLiteral("<div class='editor-label'><label for='"); Write(name); WriteLiteral("'>"); Write(HttpUtility.HtmlEncode(label)); WriteLiteral("</label></div><div class='editor-field'><input type='text' size='52' id='"); Write(name); WriteLiteral("' name='"); Write(name); WriteLiteral("' value='"); Write(HttpUtility.HtmlAttributeEncode(value ?? string.Empty)); WriteLiteral("'></div>"); }
     }
@@ -156,16 +159,18 @@ namespace SHSC.DiscoEntraDeviceSync
     public sealed class EntraSettings
     {
         private const string Scope = "Plugin:SHSC.EntraDeviceSync";
-        public string TenantId { get; set; } public string ClientId { get; set; } public string CertificateThumbprint { get; set; } public int DeviceProfileId { get; set; } public string GroupTagMappings { get; set; } public string DailySyncTimes { get; set; } public string EveryHours { get; set; } public string AuditUserId { get; set; } public bool AddDeviceComments { get; set; } public bool VerboseLogging { get; set; }
-        public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
+        public string TenantId { get; set; } public string ClientId { get; set; } public string CertificateThumbprint { get; set; } public string ServerUrl { get; set; } public int DeviceProfileId { get; set; } public string GroupTagMappings { get; set; } public string DailySyncTimes { get; set; } public string EveryHours { get; set; } public string AuditUserId { get; set; } public bool AddDeviceComments { get; set; } public bool VerboseLogging { get; set; }
+        public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && !string.IsNullOrWhiteSpace(ServerUrl) && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
         public static EntraSettings Load(Disco.Data.Repository.DiscoDataContext db)
         {
             Dictionary<string, string> values = db.ConfigurationItems.Where(i => i.Scope == Scope).ToDictionary(i => i.Key, i => i.Value);
             int profileId; int.TryParse(Value(values, "DeviceProfileId"), out profileId);
             bool addComments; bool.TryParse(Value(values, "AddDeviceComments", "true"), out addComments); bool verbose; bool.TryParse(Value(values, "VerboseLogging", "false"), out verbose);
-            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
+            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), ServerUrl = Value(values, "ServerUrl"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
         }
-        public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); }
+        public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "ServerUrl", ServerUrl); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); }
+        public string PluginPageUrl() { return (ServerUrl ?? string.Empty).TrimEnd('/') + "/Plugin/SHSC.EntraDeviceSync/Index"; }
+        public static string NormalizeServerUrl(string value) { Uri uri; if (!Uri.TryCreate((value ?? string.Empty).Trim(), UriKind.Absolute, out uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) || !string.IsNullOrWhiteSpace(uri.Query) || !string.IsNullOrWhiteSpace(uri.Fragment)) return null; return uri.GetLeftPart(UriPartial.Authority) + uri.AbsolutePath.TrimEnd('/'); }
         public Dictionary<string, int> ParseMappings() { Dictionary<string, int> result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); foreach (string sourceLine in (GroupTagMappings ?? string.Empty).Replace("\r", string.Empty).Split('\n')) { string line = sourceLine.Trim(); if (line.Length == 0) continue; string[] pair = line.Split('|'); int id; if (pair.Length != 2 || string.IsNullOrWhiteSpace(pair[0]) || !int.TryParse(pair[1].Trim(), out id) || id <= 0) throw new ArgumentException("Each Group Tag mapping must be in the format Group Tag|Profile ID."); if (result.ContainsKey(pair[0].Trim())) throw new ArgumentException("Each Group Tag can appear only once."); result.Add(pair[0].Trim(), id); } return result; }
         public List<TimeSpan> ParseDailyTimes() { List<TimeSpan> result = new List<TimeSpan>(); foreach (string value in (DailySyncTimes ?? string.Empty).Split(',')) { string time = value.Trim(); if (time.Length == 0) continue; TimeSpan parsed; if (!TimeSpan.TryParseExact(time, "hh\\:mm", null, out parsed)) throw new ArgumentException("Daily sync times must use 24-hour HH:mm format."); if (!result.Contains(parsed)) result.Add(parsed); } return result; }
         private static string Value(Dictionary<string, string> values, string key, string defaultValue = "") { return values.ContainsKey(key) ? values[key] : defaultValue; }
@@ -176,7 +181,7 @@ namespace SHSC.DiscoEntraDeviceSync
     // wakes each minute; the configuration determines whether that minute is due.
     public sealed class EntraDeviceSyncScheduledTask : ScheduledTask
     {
-        public override string TaskName { get { return "SHSC Entra Device Sync"; } }
+        public override string TaskName { get { return "Entra Device Sync"; } }
         public override bool SingleInstanceTask { get { return true; } }
         public override bool LogExceptionsOnly { get { return true; } }
         public override void InitalizeScheduledTask(DiscoDataContext database)
@@ -265,8 +270,8 @@ namespace SHSC.DiscoEntraDeviceSync
             Change(device, changes, "OSVersion", cloud.OsVersion); Change(device, changes, "Manufacturer", cloud.Manufacturer); Change(device, changes, "Model", cloud.Model);
             if (created) changes.Insert(0, "Created Disco device record");
             if (changes.Count == 0) return false;
-            string message = "SHSC Entra Device Sync changed " + device.SerialNumber + ": " + string.Join("; ", changes);
-            if (addDeviceComments) database.DeviceComments.Add(new DeviceComment { DeviceSerialNumber = device.SerialNumber, TechUserId = auditUserId, Timestamp = DateTime.Now, Comments = "## SHSC Entra Device Sync\r\n\r\n" + string.Join("\r\n", changes) });
+            string message = "Entra Device Sync changed " + device.SerialNumber + ": " + string.Join("; ", changes);
+            if (addDeviceComments) database.DeviceComments.Add(new DeviceComment { DeviceSerialNumber = device.SerialNumber, TechUserId = auditUserId, Timestamp = DateTime.Now, Comments = "## Entra Device Sync\r\n\r\n" + string.Join("\r\n", changes) });
             // Disco 2.6's no-argument LogMessage overload allocates too few log fields.
             // Supplying an argument selects the safe host overload.
             Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", message);
@@ -362,11 +367,11 @@ namespace SHSC.DiscoEntraDeviceSync
         {
             if (!confirmCleanup) return Content(RenderHome("Tick the confirmation box before removing plug-in comments."), "text/html");
             EntraSettings settings = EntraSettings.Load(Database);
-            List<DeviceComment> comments = Database.DeviceComments.Where(c => c.TechUserId == settings.AuditUserId && c.Comments.StartsWith("## SHSC Entra Device Sync")).ToList();
+            List<DeviceComment> comments = Database.DeviceComments.Where(c => c.TechUserId == settings.AuditUserId && (c.Comments.StartsWith("## SHSC Entra Device Sync") || c.Comments.StartsWith("## Entra Device Sync"))).ToList();
             foreach (DeviceComment comment in comments) Database.DeviceComments.Remove(comment);
             Database.SaveChanges();
-            Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", "Removed " + comments.Count + " SHSC Entra Device Sync device comment(s).");
-            return Content(RenderHome("Removed " + comments.Count + " SHSC Entra Device Sync device comment(s)."), "text/html");
+            Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", "Removed " + comments.Count + " Entra Device Sync device comment(s).");
+            return Content(RenderHome("Removed " + comments.Count + " Entra Device Sync device comment(s)."), "text/html");
         }
 
         private static X509Certificate2 FindCertificate(string thumbprint)
@@ -379,12 +384,12 @@ namespace SHSC.DiscoEntraDeviceSync
         }
         private string RenderHome(string message)
         {
-            EntraSettings s = EntraSettings.Load(Database); StringBuilder h = Start("SHSC Entra Device Sync");
+            EntraSettings s = EntraSettings.Load(Database); StringBuilder h = Start("Entra Device Sync");
             if (!string.IsNullOrEmpty(message)) h.Append("<p class='error'>").Append(HttpUtility.HtmlEncode(message)).Append("</p>");
             h.Append("<p>Imports Windows devices from Intune by serial number and records the Intune last-sync time as a plug-in device detail. It does not change Disco's Active Directory last-network-logon value.</p>")
              .Append("<p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("DownloadSetupScript"))).Append("'>Download Entra setup script</a></p>");
             if (!s.IsConfigured) h.Append("<p class='error'>Connection is not configured. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Configure it</a>.</p>");
-            else h.Append("<p>Configured for synchronisation. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Change configuration</a>.</p><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("SyncNow"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<button type='submit'>Sync now</button></form><hr><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("CleanupPluginComments"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<label><input type='checkbox' name='confirmCleanup' value='true'> Remove all device comments created by SHSC Entra Device Sync</label><br><button type='submit'>Remove plug-in comments</button></form>");
+            else h.Append("<p>Configured for synchronisation. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Change configuration</a>.</p><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("SyncNow"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<button type='submit'>Sync now</button></form><hr><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("CleanupPluginComments"))).Append(AntiForgery.GetHtml().ToHtmlString()).Append("<label><input type='checkbox' name='confirmCleanup' value='true'> Remove all device comments created by Entra Device Sync</label><br><button type='submit'>Remove plug-in comments</button></form>");
             return End(h);
         }
         private string RenderResults(List<SyncResult> results, int queried) { StringBuilder h = Start("Entra device sync results"); h.Append("<p>Intune returned ").Append(queried).Append(" Windows device(s).</p><table><thead><tr><th>Serial number / name</th><th>Result</th></tr></thead><tbody>"); foreach (SyncResult r in results) h.Append("<tr><td>").Append(HttpUtility.HtmlEncode(r.Key)).Append("</td><td>").Append(HttpUtility.HtmlEncode(r.Message)).Append("</td></tr>"); h.Append("</tbody></table><p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("Index"))).Append("'>Back</a></p>"); return End(h); }
@@ -420,7 +425,7 @@ $assignments = Get-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $grap
 foreach ($role in $roles) { if (-not ($assignments | Where-Object { $_.PrincipalId -eq $servicePrincipal.Id -and $_.AppRoleId -eq $role.Id })) { New-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $graph.Id -PrincipalId $servicePrincipal.Id -ResourceId $graph.Id -AppRoleId $role.Id | Out-Null } }
 $context = Get-MgContext
 Write-Host ''
-Write-Host 'Copy these values into Disco > Config > Plugins > SHSC Entra Device Sync:' -ForegroundColor Green
+Write-Host 'Copy these values into Disco > Config > Plugins > Entra Device Sync:' -ForegroundColor Green
 [pscustomobject]@{ TenantId = $context.TenantId; ClientId = $application.AppId; CertificateThumbprint = if ($cert) { $cert.Thumbprint } else { 'Existing certificate - retain the configured thumbprint' }; CertificateStore = 'LocalMachine\My' } | Format-List
 Write-Host 'The certificate private key remains on this server. Do not export it.' -ForegroundColor Yellow
 Disconnect-MgGraph | Out-Null

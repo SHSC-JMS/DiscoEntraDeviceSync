@@ -1,11 +1,11 @@
-# SHSC Entra Device Sync (first release)
+# Entra Device Sync
 
 This plug-in manually imports Windows devices from Intune into Disco by serial number and stores the Intune `lastSyncDateTime` in a plug-in device detail. It does not alter Disco's Active Directory `LastNetworkLogonDate`.
 
 ## Setup
 
 1. Install the `.discoPlugin` package in Disco.
-2. Open **Config > Plugins > SHSC Entra Device Sync** and configure one or more `Autopilot Group Tag | Disco profile ID` mappings. A fallback profile is optional and is used only for devices without a matching Group Tag.
+2. Open **Config > Plugins > Entra Device Sync**, enter the public HTTPS URL of the Disco server, and configure one or more `Autopilot Group Tag | Disco profile ID` mappings. A fallback profile is optional and is used only for devices without a matching Group Tag.
 3. Open the plug-in page and download the setup script. Run it **as Administrator on the Disco web server**. It opens Microsoft sign-in, creates a certificate in `LocalMachine\My`, creates the application registration, grants the requested Microsoft Graph application roles, and displays the Tenant ID, Client ID and certificate thumbprint.
 4. Copy those three values to the plug-in configuration page, configure optional scheduled times and/or an interval, then choose **Sync now**.
 
