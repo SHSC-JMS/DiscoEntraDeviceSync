@@ -112,7 +112,7 @@ namespace SHSC.DiscoEntraDeviceSync
             Guid value;
             if (!Guid.TryParse(settings.TenantId, out value)) { controller.ModelState.AddModelError("TenantId", "Enter the Tenant ID emitted by the setup script."); return false; }
             if (!Guid.TryParse(settings.ClientId, out value)) { controller.ModelState.AddModelError("ClientId", "Enter the Client ID emitted by the setup script."); return false; }
-            if (string.IsNullOrWhiteSpace(settings.ServerUrl)) { controller.ModelState.AddModelError("ServerUrl", "Enter the HTTPS URL used to access this Disco server."); return false; }
+            if (!settings.HasValidServerUrl) { controller.ModelState.AddModelError("ServerUrl", "Replace YourDiscoServer.domain.com with the HTTPS URL used to access this Disco server."); return false; }
             if (settings.CertificateThumbprint.Length != 40) { controller.ModelState.AddModelError("CertificateThumbprint", "Enter the SHA-1 certificate thumbprint emitted by the setup script."); return false; }
             try { settings.ParseMappings(); }
             catch (ArgumentException ex) { controller.ModelState.AddModelError("GroupTagMappings", ex.Message); return false; }
@@ -160,13 +160,14 @@ namespace SHSC.DiscoEntraDeviceSync
     {
         private const string Scope = "Plugin:SHSC.EntraDeviceSync";
         public string TenantId { get; set; } public string ClientId { get; set; } public string CertificateThumbprint { get; set; } public string ServerUrl { get; set; } public int DeviceProfileId { get; set; } public string GroupTagMappings { get; set; } public string DailySyncTimes { get; set; } public string EveryHours { get; set; } public string AuditUserId { get; set; } public bool AddDeviceComments { get; set; } public bool VerboseLogging { get; set; }
-        public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && !string.IsNullOrWhiteSpace(ServerUrl) && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
+        public bool HasValidServerUrl { get { return !string.IsNullOrWhiteSpace(ServerUrl) && !string.Equals(ServerUrl, "YourDiscoServer.domain.com", StringComparison.OrdinalIgnoreCase); } }
+        public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && HasValidServerUrl && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
         public static EntraSettings Load(Disco.Data.Repository.DiscoDataContext db)
         {
             Dictionary<string, string> values = db.ConfigurationItems.Where(i => i.Scope == Scope).ToDictionary(i => i.Key, i => i.Value);
             int profileId; int.TryParse(Value(values, "DeviceProfileId"), out profileId);
             bool addComments; bool.TryParse(Value(values, "AddDeviceComments", "true"), out addComments); bool verbose; bool.TryParse(Value(values, "VerboseLogging", "false"), out verbose);
-            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), ServerUrl = Value(values, "ServerUrl"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
+            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), ServerUrl = Value(values, "ServerUrl", "YourDiscoServer.domain.com"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
         }
         public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "ServerUrl", ServerUrl); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); }
         public string PluginPageUrl() { return (ServerUrl ?? string.Empty).TrimEnd('/') + "/Plugin/SHSC.EntraDeviceSync/Index"; }
