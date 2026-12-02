@@ -605,20 +605,17 @@ Disconnect-MgGraph | Out-Null
         {
             if (string.IsNullOrWhiteSpace(entraDeviceId)) return null;
             string accessToken = Token(settings, certificate);
-            string filter = "id eq '" + entraDeviceId.Replace("'", "''") + "'";
-            string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials?$filter=" + HttpUtility.UrlEncode(filter);
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.16.0";
-            Dictionary<string, object> page = GetJson(request, new JavaScriptSerializer()); object raw;
-            if (!page.TryGetValue("value", out raw)) return null;
-            foreach (object record in (IEnumerable)raw) { Dictionary<string, object> r = (Dictionary<string, object>)record; return new EntraLapsCredentialInfo { Id = Value(r, "id"), LastBackupDateTime = FormatGraphDate(Value(r, "lastBackupDateTime")), RefreshDateTime = FormatGraphDate(Value(r, "refreshDateTime")) }; }
-            return null;
+            string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/" + Uri.EscapeDataString(entraDeviceId);
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.18.0";
+            Dictionary<string, object> response = GetJson(request, new JavaScriptSerializer());
+            return new EntraLapsCredentialInfo { Id = Value(response, "id"), LastBackupDateTime = FormatGraphDate(Value(response, "lastBackupDateTime")), RefreshDateTime = FormatGraphDate(Value(response, "refreshDateTime")) };
         }
         public static string GetEntraLapsPassword(EntraSettings settings, X509Certificate2 certificate, string entraDeviceId)
         {
             if (string.IsNullOrWhiteSpace(entraDeviceId)) throw new ArgumentException("An Entra device ID is required.", "entraDeviceId");
             string accessToken = Token(settings, certificate);
             string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/" + Uri.EscapeDataString(entraDeviceId) + "?$select=credentials";
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.16.0";
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.18.0";
             Dictionary<string, object> response = GetJson(request, new JavaScriptSerializer()); object raw;
             if (!response.TryGetValue("credentials", out raw)) throw new InvalidOperationException("Microsoft Entra did not return a LAPS credential.");
             Dictionary<string, object> selected = ((IEnumerable)raw).Cast<object>().Select(x => (Dictionary<string, object>)x).OrderByDescending(x => ParseGraphDate(Value(x, "backupDateTime"))).FirstOrDefault();
