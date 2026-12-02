@@ -102,6 +102,19 @@ namespace SHSC.DiscoEntraDeviceSync
         }
     }
 
+    [PluginFeature(Id = "SHSC.EntraDeviceSync.LapsButton", Name = "Entra LAPS Password Button")]
+    public sealed class EntraLapsPasswordButton : UIExtensionFeature<DeviceShowModel>
+    {
+        public override void Initialize(DiscoDataContext database) { Register(); }
+        public override UIExtensionResult ExecuteAction(ControllerContext context, DeviceShowModel model)
+        {
+            if (model == null || model.Device == null || model.Device.DeviceDetails == null || string.IsNullOrWhiteSpace(model.Device.DeviceDetails.GetDetail("SHSC.EntraDeviceSync", "EntraDeviceId"))) return Nothing();
+            string serial = model.Device.SerialNumber;
+            string url = new UrlHelper(context.RequestContext).RouteUrl("Plugin", new { PluginId = "SHSC.EntraDeviceSync", PluginAction = "EntraLaps", serial = serial });
+            return ScriptInline("$(function(){var b=$('<a/>',{class:'button small',href:'#',text:'Entra LAPS Password'});b.on('click',function(e){e.preventDefault();$.get('" + HttpUtility.JavaScriptStringEncode(url) + "',function(h){$('<div/>',{html:h,title:'LOCAL ADMINISTRATION PASSWORD FOR: " + HttpUtility.JavaScriptStringEncode(serial) + "'}).dialog({modal:true,width:620,height:310,close:function(){$(this).remove();}});});});$('#Device_Show_Device_Actions').append(b);});");
+        }
+    }
+
     public sealed class EntraDeviceSyncConfiguration : PluginConfigurationHandler
     {
         public override PluginConfigurationHandlerGetResponse Get(Disco.Data.Repository.DiscoDataContext database, Controller controller)
@@ -437,6 +450,36 @@ namespace SHSC.DiscoEntraDeviceSync
             catch { return new HttpStatusCodeResult(500); }
         }
 
+        [HttpGet, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult EntraLaps(string serial)
+        {
+            Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+            if (device == null) return HttpNotFound();
+            string entraId = device.DeviceDetails.GetDetail(DetailScope, "EntraDeviceId");
+            if (string.IsNullOrWhiteSpace(entraId)) return Content("<p>No Entra device ID is recorded for this device.</p>", "text/html");
+            try
+            {
+                EntraLapsCredentialInfo info = GraphClient.GetEntraLapsCredentialInfo(EntraSettings.Load(Database), FindCertificate(EntraSettings.Load(Database).CertificateThumbprint), entraId);
+                if (info == null) return Content("<p>No Microsoft Entra LAPS password is recorded for this device.</p>", "text/html");
+                StringBuilder h = new StringBuilder("<div style='text-align:center;padding:18px'><a href='#' class='entra-laps-reveal' style='display:block;border:1px dashed #bbb;padding:14px;font-size:22px;text-decoration:none'>Reveal Password</a><p>Microsoft Entra LAPS | Last backed up ").Append(HttpUtility.HtmlEncode(info.LastBackupDateTime)).Append(" | Refreshes ").Append(HttpUtility.HtmlEncode(info.RefreshDateTime)).Append("</p></div>");
+                h.Append("<script>$('.entra-laps-reveal').click(function(e){e.preventDefault();var a=$(this);$.get('").Append(HttpUtility.JavaScriptStringEncode(PluginUrl("EntraLapsPassword"))).Append("',{serial:'").Append(HttpUtility.JavaScriptStringEncode(serial)).Append("'},function(x){a.replaceWith($('<span/>').css({'font-family':'monospace','font-size':'22px'}).text(x));});});</script>");
+                return Content(h.ToString(), "text/html");
+            }
+            catch { return Content("<p class='error'>Unable to retrieve Microsoft Entra LAPS metadata.</p>", "text/html"); }
+        }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult EntraLapsPassword(string serial)
+        {
+            Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+            if (device == null) return HttpNotFound();
+            string entraId = device.DeviceDetails.GetDetail(DetailScope, "EntraDeviceId");
+            if (string.IsNullOrWhiteSpace(entraId)) return new HttpStatusCodeResult(400);
+            EntraSettings settings = EntraSettings.Load(Database);
+            try { return Content(GraphClient.GetEntraLapsPassword(settings, FindCertificate(settings.CertificateThumbprint), entraId), "text/plain"); }
+            catch { return new HttpStatusCodeResult(500); }
+        }
+
         private static X509Certificate2 FindCertificate(string thumbprint)
         {
             using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
@@ -470,7 +513,7 @@ if (-not (Get-Module -ListAvailable Microsoft.Graph.Applications)) { throw 'Inst
 $graphAppId = '00000003-0000-0000-c000-000000000000'
 Connect-MgGraph -Scopes 'Application.ReadWrite.All','AppRoleAssignment.ReadWrite.All','Application.Read.All' -NoWelcome
 $graph = Get-MgServicePrincipal -Filter ""appId eq '$graphAppId'""
-$roleValues = 'DeviceManagementManagedDevices.Read.All','DeviceManagementServiceConfig.Read.All','Device.Read.All','BitlockerKey.Read.All'
+$roleValues = 'DeviceManagementManagedDevices.Read.All','DeviceManagementServiceConfig.Read.All','Device.Read.All','BitlockerKey.Read.All','DeviceLocalCredential.Read.All'
 $roles = foreach ($roleValue in $roleValues) { $role = $graph.AppRoles | Where-Object { $_.Value -eq $roleValue -and $_.AllowedMemberTypes -contains 'Application' }; if (-not $role) { throw ""Microsoft Graph application role not found: $roleValue"" }; $role }
 $required = @{ resourceAppId = $graphAppId; resourceAccess = @($roles | ForEach-Object { @{ id = $_.Id; type = 'Role' } }) }
 if ($ExistingClientId) {
@@ -505,6 +548,7 @@ Disconnect-MgGraph | Out-Null
 
     internal sealed class ManagedDevice { public string Id; public string DeviceName; public string SerialNumber; public string AzureAdDeviceId; public string LastSyncDateTime; public string GroupTag; public string Manufacturer; public string Model; public string OsVersion; }
     internal sealed class BitLockerRecoveryKey { public string Id; public string CreatedDateTime; public string VolumeType; }
+    internal sealed class EntraLapsCredentialInfo { public string Id; public string LastBackupDateTime; public string RefreshDateTime; }
     internal static class GraphClient
     {
         public static List<ManagedDevice> GetManagedWindowsDevices(EntraSettings settings, X509Certificate2 certificate)
@@ -557,6 +601,31 @@ Disconnect-MgGraph | Out-Null
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.14.0";
             return Value(GetJson(request, new JavaScriptSerializer()), "key");
         }
+        public static EntraLapsCredentialInfo GetEntraLapsCredentialInfo(EntraSettings settings, X509Certificate2 certificate, string entraDeviceId)
+        {
+            if (string.IsNullOrWhiteSpace(entraDeviceId)) return null;
+            string accessToken = Token(settings, certificate);
+            string filter = "id eq '" + entraDeviceId.Replace("'", "''") + "'";
+            string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials?$filter=" + HttpUtility.UrlEncode(filter);
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.16.0";
+            Dictionary<string, object> page = GetJson(request, new JavaScriptSerializer()); object raw;
+            if (!page.TryGetValue("value", out raw)) return null;
+            foreach (object record in (IEnumerable)raw) { Dictionary<string, object> r = (Dictionary<string, object>)record; return new EntraLapsCredentialInfo { Id = Value(r, "id"), LastBackupDateTime = FormatGraphDate(Value(r, "lastBackupDateTime")), RefreshDateTime = FormatGraphDate(Value(r, "refreshDateTime")) }; }
+            return null;
+        }
+        public static string GetEntraLapsPassword(EntraSettings settings, X509Certificate2 certificate, string entraDeviceId)
+        {
+            if (string.IsNullOrWhiteSpace(entraDeviceId)) throw new ArgumentException("An Entra device ID is required.", "entraDeviceId");
+            string accessToken = Token(settings, certificate);
+            string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/" + Uri.EscapeDataString(entraDeviceId) + "?$select=credentials";
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.16.0";
+            Dictionary<string, object> response = GetJson(request, new JavaScriptSerializer()); object raw;
+            if (!response.TryGetValue("credentials", out raw)) throw new InvalidOperationException("Microsoft Entra did not return a LAPS credential.");
+            Dictionary<string, object> selected = ((IEnumerable)raw).Cast<object>().Select(x => (Dictionary<string, object>)x).OrderByDescending(x => ParseGraphDate(Value(x, "backupDateTime"))).FirstOrDefault();
+            if (selected == null || string.IsNullOrWhiteSpace(Value(selected, "passwordBase64"))) throw new InvalidOperationException("Microsoft Entra did not return a LAPS password.");
+            return Encoding.Unicode.GetString(Convert.FromBase64String(Value(selected, "passwordBase64")));
+        }
+        private static string FormatGraphDate(string value) { DateTimeOffset parsed; return DateTimeOffset.TryParse(value, out parsed) ? parsed.ToLocalTime().ToString("dddd, d MMMM yyyy h:mm tt") : value; }
         private static string BitLockerVolumeType(string value)
         {
             if (value == "1") return "Operating system";

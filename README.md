@@ -13,6 +13,8 @@ The setup script requires the Microsoft Graph PowerShell SDK. It deliberately cr
 
 If an earlier plug-in release created the app registration before Group Tag or BitLocker recovery support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants and verifies the additional application permissions on the existing service principal without creating a replacement app or certificate. The script stops with an error if any requested permission is not effective.
 
+Entra LAPS password retrieval requires additional administrator consent for the Graph application permission `DeviceLocalCredential.Read.All`.
+
 ## Matching and data written
 
 - Existing devices match case-insensitively by serial number.
@@ -22,3 +24,4 @@ If an earlier plug-in release created the app registration before Group Tag or B
 - Scheduled sync supports a comma-separated daily local-server schedule (`HH:mm`) and/or an every-X-hours interval. The Disco task scheduler checks the configuration every minute and prevents concurrent sync runs.
 - The Jobs home page displays an alert when the configured certificate is missing or expires within 30 days.
 - Each sync records the number of Microsoft Entra BitLocker recovery-key records for each matched device. When the count is non-zero, the device page shows an **Entra BitLocker Recovery** button. It lists recovery-key metadata and displays a password only after an authorised user explicitly selects that key. The setup script requires administrator consent for `BitlockerKey.Read.All` because password retrieval cannot use the basic metadata permission.
+- An **Entra LAPS Password** button appears for devices with a recorded Entra device ID. It shows Microsoft Entra LAPS backup/refresh metadata, then retrieves and decodes the password only when an authorised user selects **Reveal Password**.
