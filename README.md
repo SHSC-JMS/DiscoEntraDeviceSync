@@ -11,7 +11,7 @@ This plug-in manually imports Windows devices from Intune into Disco by serial n
 
 The setup script requires the Microsoft Graph PowerShell SDK. It deliberately creates no client secret. The private certificate key stays on the Disco server.
 
-If an earlier plug-in release created the app registration before Group Tag or BitLocker recovery support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants the additional application permissions to the existing app without creating a replacement app or certificate.
+If an earlier plug-in release created the app registration before Group Tag or BitLocker recovery support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants and verifies the additional application permissions on the existing service principal without creating a replacement app or certificate. The script stops with an error if any requested permission is not effective.
 
 ## Matching and data written
 

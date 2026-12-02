@@ -478,8 +478,16 @@ if ($ExistingClientId) {
   $application = New-MgApplication -DisplayName $DisplayName -KeyCredentials @($keyCredential) -RequiredResourceAccess @($required)
   $servicePrincipal = New-MgServicePrincipal -AppId $application.AppId
 }
-$assignments = Get-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $graph.Id -All
-foreach ($role in $roles) { if (-not ($assignments | Where-Object { $_.PrincipalId -eq $servicePrincipal.Id -and $_.AppRoleId -eq $role.Id })) { New-MgServicePrincipalAppRoleAssignedTo -ServicePrincipalId $graph.Id -PrincipalId $servicePrincipal.Id -ResourceId $graph.Id -AppRoleId $role.Id | Out-Null } }
+$assignments = Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $servicePrincipal.Id -All
+foreach ($role in $roles) {
+  if (-not ($assignments | Where-Object { $_.ResourceId -eq $graph.Id -and $_.AppRoleId -eq $role.Id })) {
+    $assignment = @{ principalId = $servicePrincipal.Id; resourceId = $graph.Id; appRoleId = $role.Id }
+    New-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $servicePrincipal.Id -BodyParameter $assignment | Out-Null
+  }
+}
+$assignments = Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $servicePrincipal.Id -All
+$missing = $roles | Where-Object { $role = $_; -not ($assignments | Where-Object { $_.ResourceId -eq $graph.Id -and $_.AppRoleId -eq $role.Id }) }
+if ($missing) { throw ('Application permissions were not granted: ' + ($missing.Value -join ', ')) }
 $context = Get-MgContext
 Write-Host ''
 Write-Host 'Copy these values into Disco > Config > Plugins > Entra Device Sync:' -ForegroundColor Green
@@ -523,7 +531,7 @@ Disconnect-MgGraph | Out-Null
             JavaScriptSerializer json = new JavaScriptSerializer();
             while (!string.IsNullOrWhiteSpace(url))
             {
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.13.0";
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.14.0";
                 Dictionary<string, object> page = GetJson(request, json);
                 object raw;
                 if (page.TryGetValue("value", out raw)) foreach (object record in (IEnumerable)raw)
@@ -540,7 +548,7 @@ Disconnect-MgGraph | Out-Null
             if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("A recovery-key ID is required.", "id");
             string accessToken = Token(settings, certificate);
             string url = "https://graph.microsoft.com/v1.0/informationProtection/bitlocker/recoveryKeys/" + Uri.EscapeDataString(id) + "?$select=key";
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.13.0";
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.14.0";
             return Value(GetJson(request, new JavaScriptSerializer()), "key");
         }
         private static string BitLockerVolumeType(string value)
