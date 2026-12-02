@@ -606,7 +606,7 @@ Disconnect-MgGraph | Out-Null
             if (string.IsNullOrWhiteSpace(entraDeviceId)) return null;
             string accessToken = Token(settings, certificate);
             string url = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/" + Uri.EscapeDataString(entraDeviceId);
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.18.0";
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.19.0";
             Dictionary<string, object> response = GetJson(request, new JavaScriptSerializer());
             return new EntraLapsCredentialInfo { Id = Value(response, "id"), LastBackupDateTime = FormatGraphDate(Value(response, "lastBackupDateTime")), RefreshDateTime = FormatGraphDate(Value(response, "refreshDateTime")) };
         }
@@ -620,7 +620,14 @@ Disconnect-MgGraph | Out-Null
             if (!response.TryGetValue("credentials", out raw)) throw new InvalidOperationException("Microsoft Entra did not return a LAPS credential.");
             Dictionary<string, object> selected = ((IEnumerable)raw).Cast<object>().Select(x => (Dictionary<string, object>)x).OrderByDescending(x => ParseGraphDate(Value(x, "backupDateTime"))).FirstOrDefault();
             if (selected == null || string.IsNullOrWhiteSpace(Value(selected, "passwordBase64"))) throw new InvalidOperationException("Microsoft Entra did not return a LAPS password.");
-            return Encoding.Unicode.GetString(Convert.FromBase64String(Value(selected, "passwordBase64")));
+            return DecodeLapsPassword(Convert.FromBase64String(Value(selected, "passwordBase64")));
+        }
+        private static string DecodeLapsPassword(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return string.Empty;
+            int oddNulls = 0;
+            for (int i = 1; i < bytes.Length; i += 2) if (bytes[i] == 0) oddNulls++;
+            return bytes.Length % 2 == 0 && oddNulls * 4 >= (bytes.Length / 2) * 3 ? Encoding.Unicode.GetString(bytes) : Encoding.UTF8.GetString(bytes);
         }
         private static string FormatGraphDate(string value) { DateTimeOffset parsed; return DateTimeOffset.TryParse(value, out parsed) ? parsed.ToLocalTime().ToString("dddd, d MMMM yyyy h:mm tt") : value; }
         private static string BitLockerVolumeType(string value)
