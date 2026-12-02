@@ -1,4 +1,4 @@
 using System.Reflection;
 [assembly: AssemblyTitle("Disco Entra Device Sync")]
-[assembly: AssemblyVersion("0.3.19.0")]
-[assembly: AssemblyFileVersion("0.3.19.0")]
+[assembly: AssemblyVersion("0.3.20.0")]
+[assembly: AssemblyFileVersion("0.3.20.0")]

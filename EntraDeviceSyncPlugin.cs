@@ -18,6 +18,8 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web;
 using System.Web.Helpers;
 using System.Web.Mvc;
@@ -226,7 +228,7 @@ namespace SHSC.DiscoEntraDeviceSync
                 try
                 {
                     Status.UpdateStatus(10, "Synchronising Entra / Intune devices");
-                    EntraSyncWorker.Run(database, settings);
+                        if (!EntraSyncCoordinator.TryRunScheduled(database, settings)) { Status.UpdateStatus(100, "Scheduled Entra / Intune sync skipped because another sync is running"); EntraPluginLog.Write("Scheduled sync skipped because another Entra sync is already running."); return; }
                     Put(database, "LastAutomaticSync", DateTime.UtcNow.ToString("o"));
                     database.SaveChanges();
                     Status.UpdateStatus(100, "Entra / Intune sync finished");
@@ -252,16 +254,85 @@ namespace SHSC.DiscoEntraDeviceSync
         public static void Write(string message) { Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", message); }
     }
 
+    internal sealed class EntraSyncProgress
+    {
+        public bool IsRunning; public string Mode; public string Stage; public int Completed; public int Total; public DateTime StartedUtc; public DateTime FinishedUtc; public string Error;
+        public EntraSyncProgress Copy() { return (EntraSyncProgress)MemberwiseClone(); }
+    }
+
+    internal static class EntraSyncCoordinator
+    {
+        private const string MutexName = "SHSC.EntraDeviceSync.Sync";
+        private static readonly object ProgressLock = new object();
+        private static readonly EntraSyncProgress Progress = new EntraSyncProgress { Stage = "No sync has run in this application session." };
+
+        public static EntraSyncProgress GetProgress() { lock (ProgressLock) return Progress.Copy(); }
+
+        public static bool TryStartManual(EntraSettings settings, out string message)
+        {
+            Semaphore semaphore;
+            if (!TryAcquire(out semaphore)) { message = "A manual or scheduled Entra sync is already running."; return false; }
+            Begin("Manual");
+            try
+            {
+                Task.Factory.StartNew(() =>
+                {
+                    try
+                    {
+                        using (DiscoDataContext database = new DiscoDataContext()) EntraSyncWorker.Run(database, settings, Report);
+                        Complete("Manual sync finished successfully.");
+                        EntraPluginLog.Write("Manual sync finished successfully.");
+                    }
+                    catch (Exception ex)
+                    {
+                        Fail("Manual sync failed: " + ex.GetType().Name + ": " + ex.Message);
+                        EntraPluginLog.Write("Manual sync failed: " + ex.GetType().Name + ": " + ex.Message);
+                    }
+                    finally { semaphore.Release(); semaphore.Dispose(); }
+                }, TaskCreationOptions.LongRunning);
+            }
+            catch { semaphore.Release(); semaphore.Dispose(); throw; }
+            message = null;
+            return true;
+        }
+
+        public static bool TryRunScheduled(DiscoDataContext database, EntraSettings settings)
+        {
+            Semaphore semaphore;
+            if (!TryAcquire(out semaphore)) return false;
+            Begin("Scheduled");
+            try { EntraSyncWorker.Run(database, settings, Report); Complete("Scheduled sync finished successfully."); return true; }
+            catch (Exception ex) { Fail("Scheduled sync failed: " + ex.GetType().Name + ": " + ex.Message); throw; }
+            finally { semaphore.Release(); semaphore.Dispose(); }
+        }
+
+        private static bool TryAcquire(out Semaphore semaphore)
+        {
+            semaphore = new Semaphore(1, 1, MutexName);
+            if (semaphore.WaitOne(0)) return true;
+            semaphore.Dispose(); semaphore = null; return false;
+        }
+        private static void Begin(string mode) { lock (ProgressLock) { Progress.IsRunning = true; Progress.Mode = mode; Progress.Stage = "Starting sync"; Progress.Completed = 0; Progress.Total = 0; Progress.StartedUtc = DateTime.UtcNow; Progress.FinishedUtc = DateTime.MinValue; Progress.Error = null; } }
+        private static void Report(int completed, int total, string stage) { lock (ProgressLock) { Progress.Completed = completed; Progress.Total = total; Progress.Stage = stage; } }
+        private static void Complete(string stage) { lock (ProgressLock) { Progress.IsRunning = false; Progress.Stage = stage; Progress.FinishedUtc = DateTime.UtcNow; } }
+        private static void Fail(string error) { lock (ProgressLock) { Progress.IsRunning = false; Progress.Stage = error; Progress.Error = error; Progress.FinishedUtc = DateTime.UtcNow; } }
+    }
+
     internal static class EntraSyncWorker
     {
         private const string DetailScope = "SHSC.EntraDeviceSync";
-        public static void Run(DiscoDataContext database, EntraSettings settings)
+        public static void Run(DiscoDataContext database, EntraSettings settings, Action<int, int, string> progress = null)
         {
+            if (progress != null) progress(0, 0, "Opening the configured certificate");
             X509Certificate2 certificate = FindCertificate(settings.CertificateThumbprint);
             if (certificate == null || !certificate.HasPrivateKey) throw new InvalidOperationException("The configured certificate was not found with a private key in LocalMachine\\My.");
+            if (progress != null) progress(0, 0, "Reading Intune managed devices");
             List<ManagedDevice> cloudDevices = GraphClient.GetManagedWindowsDevices(settings, certificate); Dictionary<string, int> mappings = settings.ParseMappings();
+            int completed = 0;
             foreach (ManagedDevice cloud in cloudDevices)
             {
+                completed++;
+                if (progress != null) progress(completed, cloudDevices.Count, "Processing " + (string.IsNullOrWhiteSpace(cloud.SerialNumber) ? (cloud.DeviceName ?? "an unnamed device") : cloud.SerialNumber.Trim().ToUpperInvariant()));
                 if (string.IsNullOrWhiteSpace(cloud.SerialNumber)) continue;
                 string serial = cloud.SerialNumber.Trim().ToUpperInvariant(); int profileId = !string.IsNullOrWhiteSpace(cloud.GroupTag) && mappings.ContainsKey(cloud.GroupTag) ? mappings[cloud.GroupTag] : settings.DeviceProfileId;
                 if (profileId == 0) continue;
@@ -276,6 +347,7 @@ namespace SHSC.DiscoEntraDeviceSync
                 DeviceSyncAudit.Apply(database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, false);
                 StoreBitLockerRecoveryKeyCount(device, GraphClient.GetBitLockerRecoveryKeys(settings, certificate, cloud.AzureAdDeviceId));
             }
+            if (progress != null) progress(cloudDevices.Count, cloudDevices.Count, "Saving Disco changes");
             database.SaveChanges();
         }
         public static X509Certificate2 FindCertificate(string thumbprint) { using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine)) { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Cast<X509Certificate2>().FirstOrDefault(); } }
@@ -355,52 +427,17 @@ namespace SHSC.DiscoEntraDeviceSync
         {
             EntraSettings settings = EntraSettings.Load(Database);
             if (!settings.IsConfigured) return Content(RenderHome("Configure the tenant, application, certificate and device profile before synchronising."), "text/html");
-            string stage = "starting sync";
-            try
-            {
-                EntraPluginLog.Write("Manual sync started.");
-                stage = "opening the configured certificate";
-                X509Certificate2 certificate = FindCertificate(settings.CertificateThumbprint);
-                if (certificate == null || !certificate.HasPrivateKey) return Content(RenderHome("The configured certificate was not found with a private key in LocalMachine\\My."), "text/html");
-                stage = "reading Intune managed devices";
-                List<ManagedDevice> cloudDevices = GraphClient.GetManagedWindowsDevices(settings, certificate);
-                Dictionary<string, int> mappings = settings.ParseMappings();
-                List<SyncResult> results = new List<SyncResult>();
-                foreach (ManagedDevice cloud in cloudDevices)
-                {
-                    if (string.IsNullOrWhiteSpace(cloud.SerialNumber)) { results.Add(new SyncResult(cloud.DeviceName, "Skipped: Intune did not provide a serial number.")); continue; }
-                    string serial = cloud.SerialNumber.Trim().ToUpperInvariant();
-                    int targetProfileId = settings.DeviceProfileId;
-                    if (!string.IsNullOrWhiteSpace(cloud.GroupTag) && mappings.ContainsKey(cloud.GroupTag)) targetProfileId = mappings[cloud.GroupTag];
-                    if (targetProfileId == 0) { results.Add(new SyncResult(serial, "Skipped: no mapping for Autopilot Group Tag '" + (cloud.GroupTag ?? string.Empty) + "' and no fallback profile.")); continue; }
-                    if (settings.VerboseLogging) EntraPluginLog.Write("Manual sync processing " + serial + " from Intune device " + cloud.Id + " with Group Tag '" + (cloud.GroupTag ?? string.Empty) + "'.");
-                    stage = "loading Disco device " + serial;
-                    Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
-                    bool created = false;
-                    if (device == null)
-                    {
-                        stage = "creating Disco device " + serial;
-                        DeviceProfile profile = Database.DeviceProfiles.Find(targetProfileId);
-                        DeviceModel model = Database.DeviceModels.OrderBy(m => m.Id).FirstOrDefault();
-                        if (profile == null) throw new InvalidOperationException("The selected Disco device profile no longer exists.");
-                        if (model == null) throw new InvalidOperationException("Disco has no device model. Create a device model before importing devices.");
-                        // Do not use Device.AddOffline here: Disco 2.6's helper assumes a
-                        // DeviceModel with Id=1 exists, which is not true on this server.
-                        device = new Device { SerialNumber = serial, DeviceProfileId = profile.Id, DeviceProfile = profile, DeviceModelId = model.Id, DeviceModel = model, CreatedDate = DateTime.Now, AllowUnauthenticatedEnrol = true, DeviceDetails = new List<DeviceDetail>() };
-                        Database.Devices.Add(device);
-                        created = true;
-                    }
-                    stage = "storing sync details for " + serial;
-                    bool materiallyChanged = DeviceSyncAudit.Apply(Database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, created);
-                    EntraSyncWorker.StoreBitLockerRecoveryKeyCount(device, GraphClient.GetBitLockerRecoveryKeys(settings, certificate, cloud.AzureAdDeviceId));
-                    results.Add(new SyncResult(serial, created ? "Imported" : (materiallyChanged ? "Updated" : "Checked - no material change")));
-                }
-                stage = "saving Disco changes";
-                Database.SaveChanges();
-                EntraPluginLog.Write("Manual sync finished successfully. Processed " + cloudDevices.Count + " current Intune device record(s).");
-                return Content(RenderResults(results, cloudDevices.Count), "text/html");
-            }
-            catch (Exception ex) { EntraPluginLog.Write("Manual sync failed while " + stage + ": " + ex.GetType().Name + ": " + ex.Message); return Content(RenderHome("Sync failed while " + stage + ": " + ex.GetType().Name + ": " + ex.Message), "text/html"); }
+            string message;
+            if (!EntraSyncCoordinator.TryStartManual(settings, out message)) return Content(RenderHome(message), "text/html");
+            EntraPluginLog.Write("Manual sync started.");
+            return Content(RenderHome("Manual sync started."), "text/html");
+        }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
+        public ActionResult SyncStatus()
+        {
+            EntraSyncProgress progress = EntraSyncCoordinator.GetProgress();
+            return Json(new { running = progress.IsRunning, mode = progress.Mode, stage = progress.Stage, completed = progress.Completed, total = progress.Total, started = progress.StartedUtc == DateTime.MinValue ? null : progress.StartedUtc.ToLocalTime().ToString("dddd, d MMMM yyyy h:mm tt"), finished = progress.FinishedUtc == DateTime.MinValue ? null : progress.FinishedUtc.ToLocalTime().ToString("dddd, d MMMM yyyy h:mm tt"), error = progress.Error }, JsonRequestBehavior.AllowGet);
         }
 
         [HttpPost, ValidateAntiForgeryToken, DiscoAuthorize(Claims.Device.Actions.EnrolDevices)]
@@ -495,7 +532,11 @@ namespace SHSC.DiscoEntraDeviceSync
             h.Append("<p>Imports Windows devices from Intune by serial number and records the Intune last-sync time as a plug-in device detail. It does not change Disco's Active Directory last-network-logon value.</p>")
              .Append("<p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("DownloadSetupScript"))).Append("'>Download Entra setup script</a></p>");
             if (!s.IsConfigured) h.Append("<p class='error'>Connection is not configured. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Configure it</a>.</p>");
-            else h.Append("<p>Configured for synchronisation. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Change configuration</a>.</p><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("SyncNow"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<button type='submit'>Sync now</button></form><hr><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("CleanupPluginComments"))).Append(AntiForgery.GetHtml().ToHtmlString()).Append("<label><input type='checkbox' name='confirmCleanup' value='true'> Remove all device comments created by Entra Device Sync</label><br><button type='submit'>Remove plug-in comments</button></form>");
+            else
+            {
+                EntraSyncProgress progress = EntraSyncCoordinator.GetProgress();
+                h.Append("<p>Configured for synchronisation. <a href='/Config/Plugins/SHSC.EntraDeviceSync'>Change configuration</a>.</p><div id='entra-sync-progress' style='display:").Append(progress.IsRunning ? "block" : "none").Append(";margin:1em 0;padding:10px;border:1px solid #8ab;background:#eef'><strong id='entra-sync-stage'></strong><div style='height:16px;background:#d6d6d6;margin-top:7px'><div id='entra-sync-bar' style='height:16px;width:0;background:#3d7fb1'></div></div><span id='entra-sync-count'></span></div><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("SyncNow"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<button type='submit'").Append(progress.IsRunning ? " disabled='disabled'" : string.Empty).Append(">Sync now</button></form><script>(function(){var u='").Append(HttpUtility.JavaScriptStringEncode(PluginUrl("SyncStatus"))).Append("';function p(){$.getJSON(u,function(x){var b=$('#entra-sync-progress');if(x.running||x.finished||x.error){b.show();$('#entra-sync-stage').text((x.mode?x.mode+' sync: ':'')+(x.stage||''));var q=x.total?Math.round(100*x.completed/x.total):0;$('#entra-sync-bar').css('width',q+'%');$('#entra-sync-count').text(x.total?' '+x.completed+' of '+x.total:'');}if(x.running){setTimeout(p,1500);}});}p();})();</script><hr><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("CleanupPluginComments"))).Append(AntiForgery.GetHtml().ToHtmlString()).Append("<label><input type='checkbox' name='confirmCleanup' value='true'> Remove all device comments created by Entra Device Sync</label><br><button type='submit'>Remove plug-in comments</button></form>");
+            }
             return End(h);
         }
         private string RenderResults(List<SyncResult> results, int queried) { StringBuilder h = Start("Entra device sync results"); h.Append("<p>Intune returned ").Append(queried).Append(" Windows device(s).</p><table><thead><tr><th>Serial number / name</th><th>Result</th></tr></thead><tbody>"); foreach (SyncResult r in results) h.Append("<tr><td>").Append(HttpUtility.HtmlEncode(r.Key)).Append("</td><td>").Append(HttpUtility.HtmlEncode(r.Message)).Append("</td></tr>"); h.Append("</tbody></table><p><a href='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("Index"))).Append("'>Back</a></p>"); return End(h); }
