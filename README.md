@@ -11,7 +11,7 @@ This plug-in manually imports Windows devices from Intune into Disco by serial n
 
 The setup script requires the Microsoft Graph PowerShell SDK. It deliberately creates no client secret. The private certificate key stays on the Disco server.
 
-If an earlier plug-in release created the app registration before Group Tag support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants the Group Tag read permission to the existing app without creating a replacement app or certificate.
+If an earlier plug-in release created the app registration before Group Tag or BitLocker recovery support, download the setup script again and run it on the Disco server as Administrator with `-ExistingClientId <the configured Client ID>`. This grants the additional application permissions to the existing app without creating a replacement app or certificate.
 
 ## Matching and data written
 
@@ -21,3 +21,4 @@ If an earlier plug-in release created the app registration before Group Tag supp
 - The plug-in adds a read-only **Entra Device Sync** tab to a device page when it has stored at least one of those values.
 - Scheduled sync supports a comma-separated daily local-server schedule (`HH:mm`) and/or an every-X-hours interval. The Disco task scheduler checks the configuration every minute and prevents concurrent sync runs.
 - The Jobs home page displays an alert when the configured certificate is missing or expires within 30 days.
+- Each sync records the number of Microsoft Entra BitLocker recovery-key records for each matched device. When the count is non-zero, the device page shows an **Entra BitLocker Recovery** button. It lists recovery-key metadata and displays a password only after an authorised user explicitly selects that key. The setup script requires administrator consent for `BitlockerKey.Read.All` because password retrieval cannot use the basic metadata permission.

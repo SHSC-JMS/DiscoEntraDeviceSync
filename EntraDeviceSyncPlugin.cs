@@ -88,6 +88,20 @@ namespace SHSC.DiscoEntraDeviceSync
         }
     }
 
+    [PluginFeature(Id = "SHSC.EntraDeviceSync.BitLockerButton", Name = "Entra BitLocker Recovery Button")]
+    public sealed class EntraBitLockerRecoveryButton : UIExtensionFeature<DeviceShowModel>
+    {
+        public override void Initialize(DiscoDataContext database) { Register(); }
+        public override UIExtensionResult ExecuteAction(ControllerContext context, DeviceShowModel model)
+        {
+            int count;
+            string value = model == null || model.Device == null || model.Device.DeviceDetails == null ? null : model.Device.DeviceDetails.GetDetail("SHSC.EntraDeviceSync", "BitLockerRecoveryKeyCount");
+            if (!int.TryParse(value, out count) || count < 1) return Nothing();
+            string url = new UrlHelper(context.RequestContext).RouteUrl("Plugin", new { PluginId = "SHSC.EntraDeviceSync", PluginAction = "BitLockerRecovery", serial = model.Device.SerialNumber });
+            return ScriptInline("$(function(){var b=$('<a/>',{class:'button small',href:'#',text:'Entra BitLocker Recovery'});b.on('click',function(e){e.preventDefault();$.get('" + HttpUtility.JavaScriptStringEncode(url) + "',function(h){$('<div/>',{html:h,title:'Entra BitLocker Recovery'}).dialog({modal:true,width:980,height:420,close:function(){$(this).remove();}});});});$('#Device_Show_Device_Actions').append(b);});");
+        }
+    }
+
     public sealed class EntraDeviceSyncConfiguration : PluginConfigurationHandler
     {
         public override PluginConfigurationHandlerGetResponse Get(Disco.Data.Repository.DiscoDataContext database, Controller controller)
@@ -247,10 +261,16 @@ namespace SHSC.DiscoEntraDeviceSync
                     device = new Device { SerialNumber = serial, DeviceProfileId = profile.Id, DeviceProfile = profile, DeviceModelId = model.Id, DeviceModel = model, CreatedDate = DateTime.Now, AllowUnauthenticatedEnrol = true, DeviceDetails = new List<DeviceDetail>() }; database.Devices.Add(device);
                 }
                 DeviceSyncAudit.Apply(database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, false);
+                StoreBitLockerRecoveryKeyCount(device, GraphClient.GetBitLockerRecoveryKeys(settings, certificate, cloud.AzureAdDeviceId));
             }
             database.SaveChanges();
         }
         public static X509Certificate2 FindCertificate(string thumbprint) { using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine)) { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Cast<X509Certificate2>().FirstOrDefault(); } }
+        internal static void StoreBitLockerRecoveryKeyCount(Device device, List<BitLockerRecoveryKey> keys)
+        {
+            if (device.DeviceDetails == null) device.DeviceDetails = new List<DeviceDetail>();
+            device.SetDetail(DetailScope, "BitLockerRecoveryKeyCount", keys.Count.ToString());
+        }
     }
 
     internal static class DeviceSyncAudit
@@ -353,6 +373,7 @@ namespace SHSC.DiscoEntraDeviceSync
                     }
                     stage = "storing sync details for " + serial;
                     bool materiallyChanged = DeviceSyncAudit.Apply(Database, device, cloud, settings.AuditUserId, settings.AddDeviceComments, created);
+                    EntraSyncWorker.StoreBitLockerRecoveryKeyCount(device, GraphClient.GetBitLockerRecoveryKeys(settings, certificate, cloud.AzureAdDeviceId));
                     results.Add(new SyncResult(serial, created ? "Imported" : (materiallyChanged ? "Updated" : "Checked - no material change")));
                 }
                 stage = "saving Disco changes";
@@ -373,6 +394,41 @@ namespace SHSC.DiscoEntraDeviceSync
             Database.SaveChanges();
             Plugins.GetPlugin("SHSC.EntraDeviceSync").LogMessage("{0}", "Removed " + comments.Count + " Entra Device Sync device comment(s).");
             return Content(RenderHome("Removed " + comments.Count + " Entra Device Sync device comment(s)."), "text/html");
+        }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult BitLockerRecovery(string serial)
+        {
+            Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+            if (device == null) return HttpNotFound();
+            string entraId = device.DeviceDetails.GetDetail("SHSC.EntraDeviceSync", "EntraDeviceId");
+            if (string.IsNullOrWhiteSpace(entraId)) return Content("<p>No Entra recovery keys are recorded for this device.</p>", "text/html");
+            EntraSettings settings = EntraSettings.Load(Database);
+            try
+            {
+                List<BitLockerRecoveryKey> keys = GraphClient.GetBitLockerRecoveryKeys(settings, FindCertificate(settings.CertificateThumbprint), entraId);
+                StringBuilder h = new StringBuilder("<table><thead><tr><th>Added</th><th>Recovery Id</th><th>Recovery Password</th><th>Volume</th></tr></thead><tbody>");
+                foreach (BitLockerRecoveryKey key in keys) h.Append("<tr><td>").Append(HttpUtility.HtmlEncode(key.CreatedDateTime)).Append("</td><td>").Append(HttpUtility.HtmlEncode(key.Id)).Append("</td><td><a href='#' class='entra-key' data-id='").Append(HttpUtility.HtmlAttributeEncode(key.Id)).Append("'>Display Password</a></td><td>").Append(HttpUtility.HtmlEncode(key.VolumeType)).Append("</td></tr>");
+                h.Append("</tbody></table><script>$('.entra-key').click(function(e){e.preventDefault();var a=$(this);$.get('" + HttpUtility.JavaScriptStringEncode(PluginUrl("BitLockerPassword")) + "',{serial:'" + HttpUtility.JavaScriptStringEncode(serial) + "',id:a.data('id')},function(x){a.replaceWith($('<span/>').attr('data-clipboard','').text(x));});});</script>");
+                return Content(h.ToString(), "text/html");
+            }
+            catch { return Content("<p class='error'>Unable to retrieve Entra recovery-key metadata.</p>", "text/html"); }
+        }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult BitLockerPassword(string serial, string id)
+        {
+            Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial); if (device == null) return HttpNotFound();
+            string entraId = device.DeviceDetails.GetDetail(DetailScope, "EntraDeviceId");
+            if (string.IsNullOrWhiteSpace(entraId) || string.IsNullOrWhiteSpace(id)) return new HttpStatusCodeResult(400);
+            EntraSettings settings = EntraSettings.Load(Database);
+            try
+            {
+                X509Certificate2 certificate = FindCertificate(settings.CertificateThumbprint);
+                if (!GraphClient.GetBitLockerRecoveryKeys(settings, certificate, entraId).Any(k => string.Equals(k.Id, id, StringComparison.OrdinalIgnoreCase))) return new HttpStatusCodeResult(404);
+                return Content(GraphClient.GetBitLockerRecoveryPassword(settings, certificate, id), "text/plain");
+            }
+            catch { return new HttpStatusCodeResult(500); }
         }
 
         private static X509Certificate2 FindCertificate(string thumbprint)
@@ -408,7 +464,7 @@ if (-not (Get-Module -ListAvailable Microsoft.Graph.Applications)) { throw 'Inst
 $graphAppId = '00000003-0000-0000-c000-000000000000'
 Connect-MgGraph -Scopes 'Application.ReadWrite.All','AppRoleAssignment.ReadWrite.All','Application.Read.All' -NoWelcome
 $graph = Get-MgServicePrincipal -Filter ""appId eq '$graphAppId'""
-$roleValues = 'DeviceManagementManagedDevices.Read.All','DeviceManagementServiceConfig.Read.All','Device.Read.All'
+$roleValues = 'DeviceManagementManagedDevices.Read.All','DeviceManagementServiceConfig.Read.All','Device.Read.All','BitlockerKey.Read.All'
 $roles = foreach ($roleValue in $roleValues) { $role = $graph.AppRoles | Where-Object { $_.Value -eq $roleValue -and $_.AllowedMemberTypes -contains 'Application' }; if (-not $role) { throw ""Microsoft Graph application role not found: $roleValue"" }; $role }
 $required = @{ resourceAppId = $graphAppId; resourceAccess = @($roles | ForEach-Object { @{ id = $_.Id; type = 'Role' } }) }
 if ($ExistingClientId) {
@@ -434,6 +490,7 @@ Disconnect-MgGraph | Out-Null
     }
 
     internal sealed class ManagedDevice { public string Id; public string DeviceName; public string SerialNumber; public string AzureAdDeviceId; public string LastSyncDateTime; public string GroupTag; public string Manufacturer; public string Model; public string OsVersion; }
+    internal sealed class BitLockerRecoveryKey { public string Id; public string CreatedDateTime; public string VolumeType; }
     internal static class GraphClient
     {
         public static List<ManagedDevice> GetManagedWindowsDevices(EntraSettings settings, X509Certificate2 certificate)
@@ -456,6 +513,43 @@ Disconnect-MgGraph | Out-Null
                 .Select(g => g.OrderByDescending(d => ParseGraphDate(d.LastSyncDateTime)).First()).ToList();
         }
         private static DateTime ParseGraphDate(string value) { DateTime parsed; return DateTime.TryParse(value, out parsed) ? parsed.ToUniversalTime() : DateTime.MinValue; }
+        public static List<BitLockerRecoveryKey> GetBitLockerRecoveryKeys(EntraSettings settings, X509Certificate2 certificate, string entraDeviceId)
+        {
+            List<BitLockerRecoveryKey> keys = new List<BitLockerRecoveryKey>();
+            if (string.IsNullOrWhiteSpace(entraDeviceId)) return keys;
+            string accessToken = Token(settings, certificate);
+            string filter = "deviceId eq '" + entraDeviceId.Replace("'", "''") + "'";
+            string url = "https://graph.microsoft.com/v1.0/informationProtection/bitlocker/recoveryKeys?$filter=" + HttpUtility.UrlEncode(filter);
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            while (!string.IsNullOrWhiteSpace(url))
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.13.0";
+                Dictionary<string, object> page = GetJson(request, json);
+                object raw;
+                if (page.TryGetValue("value", out raw)) foreach (object record in (IEnumerable)raw)
+                {
+                    Dictionary<string, object> r = (Dictionary<string, object>)record;
+                    keys.Add(new BitLockerRecoveryKey { Id = Value(r, "id"), CreatedDateTime = Value(r, "createdDateTime"), VolumeType = BitLockerVolumeType(Value(r, "volumeType")) });
+                }
+                url = Value(page, "@odata.nextLink");
+            }
+            return keys;
+        }
+        public static string GetBitLockerRecoveryPassword(EntraSettings settings, X509Certificate2 certificate, string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("A recovery-key ID is required.", "id");
+            string accessToken = Token(settings, certificate);
+            string url = "https://graph.microsoft.com/v1.0/informationProtection/bitlocker/recoveryKeys/" + Uri.EscapeDataString(id) + "?$select=key";
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url); request.Headers[HttpRequestHeader.Authorization] = "Bearer " + accessToken; request.Accept = "application/json"; request.UserAgent = "SHSC-EntraDeviceSync/0.3.13.0";
+            return Value(GetJson(request, new JavaScriptSerializer()), "key");
+        }
+        private static string BitLockerVolumeType(string value)
+        {
+            if (value == "1") return "Operating system";
+            if (value == "2") return "Fixed data";
+            if (value == "3") return "Removable data";
+            return "Unknown";
+        }
         private static Dictionary<string, string> GetAutopilotGroupTags(string accessToken)
         {
             // Intune's Autopilot service has returned HTTP 500 for this tenant when the
