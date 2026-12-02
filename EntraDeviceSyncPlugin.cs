@@ -465,7 +465,7 @@ namespace SHSC.DiscoEntraDeviceSync
                 h.Append("<script>$('.entra-laps-reveal').click(function(e){e.preventDefault();var a=$(this);$.get('").Append(HttpUtility.JavaScriptStringEncode(PluginUrl("EntraLapsPassword"))).Append("',{serial:'").Append(HttpUtility.JavaScriptStringEncode(serial)).Append("'},function(x){a.replaceWith($('<span/>').css({'font-family':'monospace','font-size':'22px'}).text(x));});});</script>");
                 return Content(h.ToString(), "text/html");
             }
-            catch { return Content("<p class='error'>Unable to retrieve Microsoft Entra LAPS metadata.</p>", "text/html"); }
+            catch (Exception ex) { return Content("<p class='error'>Unable to retrieve Microsoft Entra LAPS metadata: " + HttpUtility.HtmlEncode(ex.GetType().Name + ": " + ex.Message) + "</p>", "text/html"); }
         }
 
         [HttpGet, DiscoAuthorize(Claims.Device.Show)]
@@ -477,7 +477,7 @@ namespace SHSC.DiscoEntraDeviceSync
             if (string.IsNullOrWhiteSpace(entraId)) return new HttpStatusCodeResult(400);
             EntraSettings settings = EntraSettings.Load(Database);
             try { return Content(GraphClient.GetEntraLapsPassword(settings, FindCertificate(settings.CertificateThumbprint), entraId), "text/plain"); }
-            catch { return new HttpStatusCodeResult(500); }
+            catch (Exception ex) { return Content("Unable to retrieve Microsoft Entra LAPS password: " + ex.GetType().Name + ": " + ex.Message, "text/plain"); }
         }
 
         private static X509Certificate2 FindCertificate(string thumbprint)
