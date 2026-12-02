@@ -3,7 +3,7 @@
   "Name": "Entra Device Sync",
   "Author": "St Helena Secondary College",
   "Url": "https://github.com/SHSC-JMS/DiscoEntraDeviceSync",
-  "Version": "0.3.14.0",
+  "Version": "0.3.15.0",
   "HostVersionMin": "2.6.26060.0000",
   "HostVersionMax": "2.6.26060.9999",
   "AssemblyPath": "SHSC.DiscoEntraDeviceSync.dll",

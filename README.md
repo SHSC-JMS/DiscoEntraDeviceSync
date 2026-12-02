@@ -17,7 +17,7 @@ If an earlier plug-in release created the app registration before Group Tag or B
 
 - Existing devices match case-insensitively by serial number.
 - A new device needs a non-empty serial number and is created using its mapped Group Tag profile. An unmapped device is skipped unless a fallback profile is configured.
-- The plug-in stores `IntuneDeviceId`, `EntraDeviceId`, `GroupTag`, `LastSyncDateTime`, `DeviceName`, `OSVersion`, `Manufacturer` and `Model` under device-detail scope `SHSC.EntraDeviceSync`.
+- The plug-in stores `IntuneDeviceId`, `EntraDeviceId`, `GroupTag`, `LastSyncDateTime`, `DeviceName`, `OSVersion`, `Manufacturer` and `Model` under device-detail scope `SHSC.EntraDeviceSync`. `LastSyncDateTime` is shown as **Last Intune Checkin** in the Disco server's local time zone.
 - The plug-in adds a read-only **Entra Device Sync** tab to a device page when it has stored at least one of those values.
 - Scheduled sync supports a comma-separated daily local-server schedule (`HH:mm`) and/or an every-X-hours interval. The Disco task scheduler checks the configuration every minute and prevents concurrent sync runs.
 - The Jobs home page displays an alert when the configured certificate is missing or expires within 30 days.

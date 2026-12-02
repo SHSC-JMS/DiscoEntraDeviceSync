@@ -69,7 +69,7 @@ namespace SHSC.DiscoEntraDeviceSync
                 { "OS version", model.Device.DeviceDetails.GetDetail(Scope, "OSVersion") },
                 { "Manufacturer", model.Device.DeviceDetails.GetDetail(Scope, "Manufacturer") },
                 { "Model", model.Device.DeviceDetails.GetDetail(Scope, "Model") },
-                { "Intune last sync", model.Device.DeviceDetails.GetDetail(Scope, "LastSyncDateTime") }
+                { "Last Intune Checkin", model.Device.DeviceDetails.GetDetail(Scope, "LastSyncDateTime") }
             };
             if (values.All(v => string.IsNullOrWhiteSpace(v.Value))) return Nothing();
 
@@ -285,7 +285,7 @@ namespace SHSC.DiscoEntraDeviceSync
             Change(device, changes, "IntuneDeviceId", cloud.Id); Change(device, changes, "EntraDeviceId", cloud.AzureAdDeviceId);
             // Intune's last-sync value is heartbeat telemetry. Keep it current without
             // creating a device comment or log entry every time Intune checks in.
-            device.SetDetail(Scope, "LastSyncDateTime", string.IsNullOrWhiteSpace(cloud.LastSyncDateTime) ? null : cloud.LastSyncDateTime);
+            device.SetDetail(Scope, "LastSyncDateTime", FormatIntuneCheckin(cloud.LastSyncDateTime));
             Change(device, changes, "GroupTag", cloud.GroupTag);
             device.SetDetail(Scope, "DeviceName", string.IsNullOrWhiteSpace(cloud.DeviceName) ? null : cloud.DeviceName);
             Change(device, changes, "OSVersion", cloud.OsVersion); Change(device, changes, "Manufacturer", cloud.Manufacturer); Change(device, changes, "Model", cloud.Model);
@@ -303,6 +303,12 @@ namespace SHSC.DiscoEntraDeviceSync
             string next = string.IsNullOrWhiteSpace(value) ? null : value; string previous = device.DeviceDetails.GetDetail(Scope, key);
             if (string.Equals(previous, next, StringComparison.Ordinal)) return;
             device.SetDetail(Scope, key, next); changes.Add(key + ": " + (previous ?? "(empty)") + " -> " + (next ?? "(empty)"));
+        }
+        private static string FormatIntuneCheckin(string value)
+        {
+            DateTimeOffset checkin;
+            if (!DateTimeOffset.TryParse(value, out checkin)) return string.IsNullOrWhiteSpace(value) ? null : value;
+            return checkin.ToLocalTime().ToString("dddd, d MMMM yyyy h:mm tt");
         }
         private static void UpdateDiscoDeviceName(Device device, string intuneDeviceName, List<string> changes)
         {
