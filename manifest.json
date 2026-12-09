@@ -3,7 +3,7 @@
   "Name": "Entra Device Sync",
   "Author": "St Helena Secondary College",
   "Url": "https://github.com/SHSC-JMS/DiscoEntraDeviceSync",
-  "Version": "0.3.21.0",
+  "Version": "0.4.1.0",
   "HostVersionMin": "2.6.26340.0000",
   "HostVersionMax": "2.6.26340.9999",
   "AssemblyPath": "SHSC.DiscoEntraDeviceSync.dll",
@@ -37,6 +37,13 @@
       "Id": "SHSC.EntraDeviceSync.LapsButton",
       "Name": "Entra LAPS Password Button",
       "TypeName": "SHSC.DiscoEntraDeviceSync.EntraLapsPasswordButton",
+      "CategoryTypeName": "Disco.Services.Plugins.Features.UIExtension.UIExtensionFeature`1",
+      "PrimaryFeature": false
+    },
+    {
+      "Id": "SHSC.EntraDeviceSync.AdminLoginButton",
+      "Name": "Entra administrator login button",
+      "TypeName": "SHSC.DiscoEntraDeviceSync.EntraAdminLoginButton",
       "CategoryTypeName": "Disco.Services.Plugins.Features.UIExtension.UIExtensionFeature`1",
       "PrimaryFeature": false
     }

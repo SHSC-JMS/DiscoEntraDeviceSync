@@ -117,6 +117,21 @@ namespace SHSC.DiscoEntraDeviceSync
         }
     }
 
+    [PluginFeature(Id = "SHSC.EntraDeviceSync.AdminLoginButton", Name = "Entra administrator login button")]
+    public sealed class EntraAdminLoginButton : UIExtensionFeature<DeviceShowModel>
+    {
+        public override void Initialize(DiscoDataContext database) { Register(); }
+        public override UIExtensionResult ExecuteAction(ControllerContext context, DeviceShowModel model)
+        {
+            if (model == null || model.Device == null || model.Device.DeviceDetails == null) return Nothing();
+            EntraSettings settings;
+            using (DiscoDataContext database = new DiscoDataContext()) settings = EntraSettings.Load(database);
+            if (string.IsNullOrWhiteSpace(settings.EntraAdminAccountName) || string.IsNullOrWhiteSpace(settings.DeviceCertificateRootThumbprint) || string.IsNullOrWhiteSpace(model.Device.DeviceDetails.GetDetail("SHSC.EntraDeviceSync", "EntraDeviceId"))) return Nothing();
+            string url = new UrlHelper(context.RequestContext).RouteUrl("Plugin", new { PluginId = "SHSC.EntraDeviceSync", PluginAction = "EntraAdminLogin", serial = model.Device.SerialNumber });
+            return ScriptInline("$(function(){var b=$('<a/>',{class:'button small',href:'#',text:'Entra Admin Login'});b.on('click',function(e){e.preventDefault();$.get('" + HttpUtility.JavaScriptStringEncode(url) + "',function(h){$('<div/>',{html:h,title:'ENTRA ADMIN LOGIN: " + HttpUtility.JavaScriptStringEncode(model.Device.SerialNumber) + "'}).dialog({modal:true,width:520,close:function(){$(this).remove();}});});});$('#Device_Show_Device_Actions').append(b);});");
+        }
+    }
+
     public sealed class EntraDeviceSyncConfiguration : PluginConfigurationHandler
     {
         public override PluginConfigurationHandlerGetResponse Get(Disco.Data.Repository.DiscoDataContext database, Controller controller)
@@ -136,13 +151,15 @@ namespace SHSC.DiscoEntraDeviceSync
             EntraSettings settings = new EntraSettings {
                 TenantId = (form["TenantId"] ?? string.Empty).Trim(), ClientId = (form["ClientId"] ?? string.Empty).Trim(), ServerUrl = EntraSettings.NormalizeServerUrl(form["ServerUrl"]),
                 CertificateThumbprint = NormalizeThumbprint(form["CertificateThumbprint"]), DeviceProfileId = profileId, GroupTagMappings = form["GroupTagMappings"] ?? string.Empty,
-                DailySyncTimes = form["DailySyncTimes"] ?? string.Empty, EveryHours = form["EveryHours"] ?? string.Empty, AuditUserId = (form["AuditUserId"] ?? string.Empty).Trim(), AddDeviceComments = string.Equals(form["AddDeviceComments"], "true", StringComparison.OrdinalIgnoreCase), VerboseLogging = string.Equals(form["VerboseLogging"], "true", StringComparison.OrdinalIgnoreCase)
+                DailySyncTimes = form["DailySyncTimes"] ?? string.Empty, EveryHours = form["EveryHours"] ?? string.Empty, AuditUserId = (form["AuditUserId"] ?? string.Empty).Trim(), AddDeviceComments = string.Equals(form["AddDeviceComments"], "true", StringComparison.OrdinalIgnoreCase), VerboseLogging = string.Equals(form["VerboseLogging"], "true", StringComparison.OrdinalIgnoreCase),
+                DeviceCertificateRootThumbprint = NormalizeThumbprint(form["DeviceCertificateRootThumbprint"]), DeviceCertificateCommonNameSuffix = (form["DeviceCertificateCommonNameSuffix"] ?? string.Empty).Trim(), DeviceCertificateTemplateName = (form["DeviceCertificateTemplateName"] ?? string.Empty).Trim(), EntraAdminAccountName = (form["EntraAdminAccountName"] ?? string.Empty).Trim()
             };
             Guid value;
             if (!Guid.TryParse(settings.TenantId, out value)) { controller.ModelState.AddModelError("TenantId", "Enter the Tenant ID emitted by the setup script."); return false; }
             if (!Guid.TryParse(settings.ClientId, out value)) { controller.ModelState.AddModelError("ClientId", "Enter the Client ID emitted by the setup script."); return false; }
             if (!settings.HasValidServerUrl) { controller.ModelState.AddModelError("ServerUrl", "Replace YourDiscoServer.domain.com with the HTTPS URL used to access this Disco server."); return false; }
             if (settings.CertificateThumbprint.Length != 40) { controller.ModelState.AddModelError("CertificateThumbprint", "Enter the SHA-1 certificate thumbprint emitted by the setup script."); return false; }
+            if (!string.IsNullOrWhiteSpace(settings.DeviceCertificateRootThumbprint) && settings.DeviceCertificateRootThumbprint.Length != 40) { controller.ModelState.AddModelError("DeviceCertificateRootThumbprint", "Enter the SHA-1 thumbprint of the trusted device-certificate root CA."); return false; }
             try { settings.ParseMappings(); }
             catch (ArgumentException ex) { controller.ModelState.AddModelError("GroupTagMappings", ex.Message); return false; }
             if (settings.DeviceProfileId == 0 && settings.ParseMappings().Count == 0) { controller.ModelState.AddModelError("GroupTagMappings", "Configure at least one Group Tag mapping or a fallback profile."); return false; }
@@ -169,6 +186,11 @@ namespace SHSC.DiscoEntraDeviceSync
             TextBox("TenantId", "Tenant ID", m.Settings.TenantId);
             TextBox("ClientId", "Application (client) ID", m.Settings.ClientId);
             TextBox("CertificateThumbprint", "Certificate thumbprint", m.Settings.CertificateThumbprint);
+            WriteLiteral("<h2>Entra administrator login companion</h2><p>The Intune-deployed client proves its device identity with a Cloudpath-issued machine certificate. Configure the issuer policy before enabling client transactions.</p>");
+            TextBox("DeviceCertificateRootThumbprint", "Trusted device certificate root thumbprint", m.Settings.DeviceCertificateRootThumbprint);
+            TextBox("DeviceCertificateCommonNameSuffix", "Device certificate common-name suffix", m.Settings.DeviceCertificateCommonNameSuffix);
+            TextBox("DeviceCertificateTemplateName", "Device certificate template name", m.Settings.DeviceCertificateTemplateName);
+            TextBox("EntraAdminAccountName", "Local Entra LAPS account name", m.Settings.EntraAdminAccountName);
             TextBox("DailySyncTimes", "Daily sync times", m.Settings.DailySyncTimes);
             WriteLiteral("<p class='field-validation-valid'>Optional. Comma-separated local server times in 24-hour HH:mm format, for example 06:30,12:00,18:30.</p>");
             TextBox("EveryHours", "Also sync every X hours", m.Settings.EveryHours);
@@ -189,6 +211,7 @@ namespace SHSC.DiscoEntraDeviceSync
     {
         private const string Scope = "Plugin:SHSC.EntraDeviceSync";
         public string TenantId { get; set; } public string ClientId { get; set; } public string CertificateThumbprint { get; set; } public string ServerUrl { get; set; } public int DeviceProfileId { get; set; } public string GroupTagMappings { get; set; } public string DailySyncTimes { get; set; } public string EveryHours { get; set; } public string AuditUserId { get; set; } public bool AddDeviceComments { get; set; } public bool VerboseLogging { get; set; }
+        public string DeviceCertificateRootThumbprint { get; set; } public string DeviceCertificateCommonNameSuffix { get; set; } public string DeviceCertificateTemplateName { get; set; } public string EntraAdminAccountName { get; set; }
         public bool HasValidServerUrl { get { return !string.IsNullOrWhiteSpace(ServerUrl) && !string.Equals(ServerUrl, "YourDiscoServer.domain.com", StringComparison.OrdinalIgnoreCase); } }
         public bool IsConfigured { get { return !string.IsNullOrWhiteSpace(TenantId) && !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(CertificateThumbprint) && HasValidServerUrl && (DeviceProfileId > 0 || ParseMappings().Count > 0); } }
         public static EntraSettings Load(Disco.Data.Repository.DiscoDataContext db)
@@ -196,9 +219,9 @@ namespace SHSC.DiscoEntraDeviceSync
             Dictionary<string, string> values = db.ConfigurationItems.Where(i => i.Scope == Scope).ToDictionary(i => i.Key, i => i.Value);
             int profileId; int.TryParse(Value(values, "DeviceProfileId"), out profileId);
             bool addComments; bool.TryParse(Value(values, "AddDeviceComments", "true"), out addComments); bool verbose; bool.TryParse(Value(values, "VerboseLogging", "false"), out verbose);
-            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), ServerUrl = Value(values, "ServerUrl", "YourDiscoServer.domain.com"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose };
+            return new EntraSettings { TenantId = Value(values, "TenantId"), ClientId = Value(values, "ClientId"), CertificateThumbprint = Value(values, "CertificateThumbprint"), ServerUrl = Value(values, "ServerUrl", "YourDiscoServer.domain.com"), DeviceProfileId = profileId, GroupTagMappings = Value(values, "GroupTagMappings"), DailySyncTimes = Value(values, "DailySyncTimes"), EveryHours = Value(values, "EveryHours"), AuditUserId = Value(values, "AuditUserId", "SHSC\\DiscoSync"), AddDeviceComments = addComments, VerboseLogging = verbose, DeviceCertificateRootThumbprint = Value(values, "DeviceCertificateRootThumbprint", "08A07EC358010846622856C411A72243ADC12B9E"), DeviceCertificateCommonNameSuffix = Value(values, "DeviceCertificateCommonNameSuffix", "@devices.sthelena.vic.edu.au"), DeviceCertificateTemplateName = Value(values, "DeviceCertificateTemplateName", "username@devices.sthelena.vic.edu.au"), EntraAdminAccountName = Value(values, "EntraAdminAccountName") };
         }
-        public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "ServerUrl", ServerUrl); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); }
+        public void Save(Disco.Data.Repository.DiscoDataContext db) { Put(db, "TenantId", TenantId); Put(db, "ClientId", ClientId); Put(db, "CertificateThumbprint", CertificateThumbprint); Put(db, "ServerUrl", ServerUrl); Put(db, "DeviceProfileId", DeviceProfileId.ToString()); Put(db, "GroupTagMappings", GroupTagMappings); Put(db, "DailySyncTimes", DailySyncTimes); Put(db, "EveryHours", EveryHours); Put(db, "AuditUserId", AuditUserId); Put(db, "AddDeviceComments", AddDeviceComments.ToString()); Put(db, "VerboseLogging", VerboseLogging.ToString()); Put(db, "DeviceCertificateRootThumbprint", DeviceCertificateRootThumbprint); Put(db, "DeviceCertificateCommonNameSuffix", DeviceCertificateCommonNameSuffix); Put(db, "DeviceCertificateTemplateName", DeviceCertificateTemplateName); Put(db, "EntraAdminAccountName", EntraAdminAccountName); }
         public string PluginPageUrl() { return (ServerUrl ?? string.Empty).TrimEnd('/') + "/Plugin/SHSC.EntraDeviceSync/Index"; }
         public static string NormalizeServerUrl(string value) { Uri uri; if (!Uri.TryCreate((value ?? string.Empty).Trim(), UriKind.Absolute, out uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) || !string.IsNullOrWhiteSpace(uri.Query) || !string.IsNullOrWhiteSpace(uri.Fragment)) return null; return uri.GetLeftPart(UriPartial.Authority) + uri.AbsolutePath.TrimEnd('/'); }
         public Dictionary<string, int> ParseMappings() { Dictionary<string, int> result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); foreach (string sourceLine in (GroupTagMappings ?? string.Empty).Replace("\r", string.Empty).Split('\n')) { string line = sourceLine.Trim(); if (line.Length == 0) continue; string[] pair = line.Split('|'); int id; if (pair.Length != 2 || string.IsNullOrWhiteSpace(pair[0]) || !int.TryParse(pair[1].Trim(), out id) || id <= 0) throw new ArgumentException("Each Group Tag mapping must be in the format Group Tag|Profile ID."); if (result.ContainsKey(pair[0].Trim())) throw new ArgumentException("Each Group Tag can appear only once."); result.Add(pair[0].Trim(), id); } return result; }
@@ -516,6 +539,77 @@ namespace SHSC.DiscoEntraDeviceSync
             try { return Content(GraphClient.GetEntraLapsPassword(settings, FindCertificate(settings.CertificateThumbprint), entraId), "text/plain"); }
             catch (Exception ex) { return Content("Unable to retrieve Microsoft Entra LAPS password: " + ex.GetType().Name + ": " + ex.Message, "text/plain"); }
         }
+
+        [HttpGet, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult EntraAdminLogin(string serial)
+        {
+            Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == serial);
+            if (device == null) return HttpNotFound();
+            EntraSettings settings = EntraSettings.Load(Database);
+            if (string.IsNullOrWhiteSpace(settings.EntraAdminAccountName) || string.IsNullOrWhiteSpace(settings.DeviceCertificateRootThumbprint)) return Content("<p class='error'>Configure the Entra administrator-login companion before using it.</p>", "text/html");
+            PendingLogin pending;
+            try { pending = EntraAdminLoginTransactions.CheckIn(serial, device.DeviceDetails.GetDetail(DetailScope, "DeviceName"), null); }
+            catch (Exception ex) { return Content("<p class='error'>Unable to start administrator login: " + HttpUtility.HtmlEncode(ex.Message) + "</p>", "text/html"); }
+            StringBuilder html = new StringBuilder("<div style='padding:16px'><p>Enter the four-digit code shown by the EntraSync client on this device. This request expires ").Append(HttpUtility.HtmlEncode(pending.ExpiresUtc.ToLocalTime().ToString("h:mm tt"))).Append(".</p><form method='post' action='").Append(HttpUtility.HtmlAttributeEncode(PluginUrl("ApproveEntraAdminLogin"))).Append("'>").Append(AntiForgery.GetHtml().ToHtmlString()).Append("<input type='hidden' name='serial' value='").Append(HttpUtility.HtmlAttributeEncode(serial)).Append("'><label for='pin'>Code</label> <input id='pin' name='pin' maxlength='4' pattern='[0-9]{4}' autocomplete='off'><button type='submit'>Approve login</button></form></div>");
+            return Content(html.ToString(), "text/html");
+        }
+
+        [HttpPost, ValidateAntiForgeryToken, DiscoAuthorize(Claims.Device.Show)]
+        public ActionResult ApproveEntraAdminLogin(string serial, string pin)
+        {
+            try { PendingLogin pending = EntraAdminLoginTransactions.Approve(serial, pin); EntraPluginLog.Write("Entra administrator login approved for " + serial + "; expires " + pending.ExpiresUtc.ToString("o") + "."); return Content("<p>Login approved. The enrolled client has until " + HttpUtility.HtmlEncode(pending.ExpiresUtc.ToLocalTime().ToString("h:mm tt")) + " to consume this one-time approval.</p>", "text/html"); }
+            catch (Exception ex) { return Content("<p class='error'>" + HttpUtility.HtmlEncode(ex.Message) + "</p>", "text/html"); }
+        }
+
+        // This endpoint deliberately has no Disco user authorization filter: it is
+        // authenticated by the signed machine-certificate proof below. Do not add
+        // an anti-forgery filter; LogonUI has no Disco browser session or cookie.
+        [HttpPost]
+        public ActionResult EntraAdminLoginClient()
+        {
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = 1024 * 1024 };
+                EntraAdminLoginClientRequest request;
+                using (StreamReader reader = new StreamReader(ControllerContext.HttpContext.Request.InputStream, Encoding.UTF8)) request = serializer.Deserialize<EntraAdminLoginClientRequest>(reader.ReadToEnd());
+                if (request == null || request.Proof == null || string.IsNullOrWhiteSpace(request.Operation)) throw new InvalidOperationException("A signed client request is required.");
+
+                EntraSettings settings = EntraSettings.Load(Database);
+                if (string.IsNullOrWhiteSpace(settings.EntraAdminAccountName) || string.IsNullOrWhiteSpace(settings.DeviceCertificateRootThumbprint)) throw new InvalidOperationException("The Entra administrator-login companion is not configured.");
+                EntraAdminLoginCertificatePolicy policy = new EntraAdminLoginCertificatePolicy { TrustedRootThumbprint = settings.DeviceCertificateRootThumbprint, ExpectedCommonNameSuffix = settings.DeviceCertificateCommonNameSuffix, ExpectedTemplateName = settings.DeviceCertificateTemplateName };
+                X509Certificate2 certificate = policy.Validate(request.Proof, TimeSpan.FromMinutes(2));
+                Device device = Database.Devices.Include("DeviceDetails").SingleOrDefault(d => d.SerialNumber == request.Proof.SerialNumber);
+                if (device == null || string.IsNullOrWhiteSpace(device.DeviceDetails.GetDetail(DetailScope, "EntraDeviceId"))) throw new InvalidOperationException("This device is not enrolled for Entra administrator login.");
+                string registeredName = device.DeviceDetails.GetDetail(DetailScope, "DeviceName");
+                if (string.IsNullOrWhiteSpace(registeredName) || !string.Equals(registeredName, request.Proof.DeviceName, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The device proof does not match the enrolled device name.");
+
+                if (string.Equals(request.Operation, "CheckIn", StringComparison.OrdinalIgnoreCase))
+                {
+                    PendingLogin pending = EntraAdminLoginTransactions.CheckIn(device.SerialNumber, registeredName, null, certificate.Thumbprint);
+                    return ClientJson(new EntraAdminLoginClientResponse { Status = "Pending", Pin = pending.Pin });
+                }
+                if (!string.Equals(request.Operation, "Consume", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unsupported client operation.");
+
+                PendingLogin approved;
+                if (!EntraAdminLoginTransactions.TryConsume(device.SerialNumber, certificate.Thumbprint, out approved)) return ClientJson(new EntraAdminLoginClientResponse { Status = "Pending" });
+                string password = GraphClient.GetEntraLapsPassword(settings, FindCertificate(settings.CertificateThumbprint), device.DeviceDetails.GetDetail(DetailScope, "EntraDeviceId"));
+                byte[] encrypted;
+                using (RSA rsa = certificate.GetRSAPublicKey())
+                {
+                    if (rsa == null) throw new InvalidOperationException("The device certificate has no RSA public key.");
+                    encrypted = rsa.Encrypt(Encoding.UTF8.GetBytes(password), RSAEncryptionPadding.OaepSHA1);
+                }
+                EntraPluginLog.Write("Entra administrator login credential released for " + device.SerialNumber + ".");
+                return ClientJson(new EntraAdminLoginClientResponse { Status = "Approved", AccountName = settings.EntraAdminAccountName, EncryptedPasswordBase64 = Convert.ToBase64String(encrypted) });
+            }
+            catch (Exception ex)
+            {
+                EntraPluginLog.Write("Entra administrator-login client request failed: " + ex.GetType().Name + ".");
+                return ClientJson(new EntraAdminLoginClientResponse { Status = "Error", Error = "The administrator-login request could not be completed." });
+            }
+        }
+
+        private ActionResult ClientJson(EntraAdminLoginClientResponse response) { return Json(response, JsonRequestBehavior.DenyGet); }
 
         private static X509Certificate2 FindCertificate(string thumbprint)
         {

@@ -26,6 +26,6 @@
     <Reference Include="Disco.Models"><HintPath>$(DiscoBin)\Disco.Models.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="Disco.Services"><HintPath>$(DiscoBin)\Disco.Services.dll</HintPath><Private>False</Private></Reference>
   </ItemGroup>
-  <ItemGroup><Compile Include="EntraDeviceSyncPlugin.cs" /><Compile Include="Properties\AssemblyInfo.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="EntraDeviceSyncPlugin.cs" /><Compile Include="EntraAdminLoginProtocol.cs" /><Compile Include="EntraAdminLoginTransactions.cs" /><Compile Include="Properties\AssemblyInfo.cs" /></ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>
