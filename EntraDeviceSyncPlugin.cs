@@ -22,6 +22,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Transactions;
 using System.Web;
 using System.Web.Helpers;
 using System.Web.Mvc;
@@ -388,6 +389,11 @@ namespace SHSC.DiscoEntraDeviceSync
             if (progress != null) progress(0, 0, "Reading Intune managed devices");
             List<ManagedDevice> cloudDevices = GraphClient.GetManagedWindowsDevices(settings, certificate); Dictionary<string, int> mappings = settings.ParseMappings(); HashSet<int> primaryUserProfileIds = settings.ParsePrimaryUserProfileIds();
             int completed = 0;
+            // Entity Framework's change tracker is not a persistence boundary. An
+            // ambient transaction guarantees every database write made by a log-only
+            // sync is rolled back when the scope is disposed.
+            using (TransactionScope dryRunTransaction = settings.DryRun ? new TransactionScope() : null)
+            {
             foreach (ManagedDevice cloud in cloudDevices)
             {
                 completed++;
@@ -407,23 +413,15 @@ namespace SHSC.DiscoEntraDeviceSync
                 AssignPrimaryUserIfEligible(database, device, cloud, primaryUserProfileIds, settings);
                 StoreBitLockerRecoveryKeyCount(device, GraphClient.GetBitLockerRecoveryKeys(settings, certificate, cloud.AzureAdDeviceId));
             }
-            if (progress != null) progress(cloudDevices.Count, cloudDevices.Count, settings.DryRun ? "Dry run complete - discarding pending Disco changes" : "Saving Disco changes");
-            if (settings.DryRun) DiscardPendingChanges(database); else database.SaveChanges();
+                if (progress != null) progress(cloudDevices.Count, cloudDevices.Count, settings.DryRun ? "Dry run complete - rolling back Disco changes" : "Saving Disco changes");
+                database.SaveChanges();
+            }
         }
         public static X509Certificate2 FindCertificate(string thumbprint) { using (X509Store store = new X509Store(StoreName.My, StoreLocation.LocalMachine)) { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); return store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, false).Cast<X509Certificate2>().FirstOrDefault(); } }
         internal static void StoreBitLockerRecoveryKeyCount(Device device, List<BitLockerRecoveryKey> keys)
         {
             if (device.DeviceDetails == null) device.DeviceDetails = new List<DeviceDetail>();
             device.SetDetail(DetailScope, "BitLockerRecoveryKeyCount", keys.Count.ToString());
-        }
-        private static void DiscardPendingChanges(DiscoDataContext database)
-        {
-            foreach (var entry in database.ChangeTracker.Entries().Where(e => e.State != EntityState.Unchanged).ToList())
-            {
-                if (entry.State == EntityState.Added) entry.State = EntityState.Detached;
-                else if (entry.State == EntityState.Modified) entry.CurrentValues.SetValues(entry.OriginalValues);
-                else if (entry.State == EntityState.Deleted) entry.State = EntityState.Unchanged;
-            }
         }
         private static void AssignPrimaryUserIfEligible(DiscoDataContext database, Device device, ManagedDevice cloud, HashSet<int> profileIds, EntraSettings settings)
         {
