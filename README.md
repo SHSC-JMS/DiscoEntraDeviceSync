@@ -19,6 +19,7 @@ Entra LAPS password retrieval requires additional administrator consent for the 
 
 - Existing devices match case-insensitively by serial number.
 - A new device needs a non-empty serial number and is created using its mapped Group Tag profile. An unmapped device is skipped unless a fallback profile is configured.
+- Primary-user matching is opt-in per Device Profile. Select one or more profiles in the configuration page to assign an unassigned, non-decommissioned Disco device to its Intune primary user. The match uses Intune's `userPrincipalName` and requires exactly one Disco user match (UPN first, then Email Address or Department Email details). Existing Disco assignments are never replaced. Leaving every profile unselected disables primary-user matching.
 - The plug-in stores `IntuneDeviceId`, `EntraDeviceId`, `GroupTag`, `LastSyncDateTime`, `DeviceName`, `OSVersion`, `Manufacturer` and `Model` under device-detail scope `SHSC.EntraDeviceSync`. `LastSyncDateTime` is shown as **Last Intune Checkin** in the Disco server's local time zone.
 - The plug-in adds a read-only **Entra Device Sync** tab to a device page when it has stored at least one of those values.
 - Scheduled sync supports a comma-separated daily local-server schedule (`HH:mm`) and/or an every-X-hours interval. The Disco task scheduler checks the configuration every minute. A shared named semaphore prevents a scheduled or manual sync from running while another Entra sync is active; the skipped scheduled run is logged.
