@@ -445,18 +445,25 @@ namespace SHSC.DiscoEntraDeviceSync
             }
             if (string.Equals(device.AssignedUserId, user.UserId, StringComparison.OrdinalIgnoreCase)) return;
             bool overwritingAssignment = device.AssignedUserId != null;
+            string previousAssignment = FormatAssignment(device.AssignedUser, device.AssignedUserId);
+            string newAssignment = FormatAssignment(user, user.UserId);
             DeviceUserAssignment assignment = new DeviceUserAssignment { Device = device, DeviceSerialNumber = device.SerialNumber, AssignedUser = user, AssignedUserId = user.UserId, AssignedDate = DateTime.Now };
             database.DeviceUserAssignments.Add(assignment);
             device.AssignedUser = user;
             device.AssignedUserId = user.UserId;
             string assignmentAction = overwritingAssignment ? "reassigned" : "assigned";
-            string message = "Entra Device Sync " + assignmentAction + " " + device.SerialNumber + " to Intune primary user " + user.DisplayName + " [" + user.UserId + "]";
+            string message = "Entra Device Sync " + assignmentAction + " " + device.SerialNumber + " assignment: " + previousAssignment + " -> " + newAssignment;
             if (settings.AddDeviceComments)
             {
                 if (database.Users.Find(settings.AuditUserId) == null) database.Users.Add(new User { UserId = settings.AuditUserId, DisplayName = "SHSC Disco Sync (Automated)" });
-                database.DeviceComments.Add(new DeviceComment { DeviceSerialNumber = device.SerialNumber, TechUserId = settings.AuditUserId, Timestamp = DateTime.Now, Comments = "## Entra Device Sync\r\n\r\n" + (overwritingAssignment ? "Reassigned" : "Assigned") + " to Intune primary user: " + user.DisplayName + " [" + user.UserId + "]" });
+                database.DeviceComments.Add(new DeviceComment { DeviceSerialNumber = device.SerialNumber, TechUserId = settings.AuditUserId, Timestamp = DateTime.Now, Comments = "## Entra Device Sync\r\n\r\n" + (overwritingAssignment ? "Reassigned" : "Assigned") + " device assignment: " + previousAssignment + " -> " + newAssignment });
             }
             EntraPluginLog.Write(message);
+        }
+        private static string FormatAssignment(User user, string userId)
+        {
+            if (string.IsNullOrWhiteSpace(userId)) return "(unassigned)";
+            return string.IsNullOrWhiteSpace(user == null ? null : user.DisplayName) ? "[" + userId + "]" : user.DisplayName + " [" + userId + "]";
         }
         private static User FindUserByPrincipalName(DiscoDataContext database, string principalName)
         {
